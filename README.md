@@ -9,13 +9,15 @@ Choose **`mrt2_small` (230M)** for ultra-fast streaming on free T4 GPUs, or **`m
 ## One-Click Launch Options
 
 ### 1. Google Colab (Free T4 GPU — $0/month)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/magenta/lyria-rt-migration/blob/main/notebooks/Prompt_DJ_MRT2.ipynb)
+
 Runs directly on Google Colab's free T4 (`mrt2_small`) or Colab Pro L4 (`mrt2_base`). Renders the live Prompt DJ UI inline inside the notebook with zero external accounts, plus an optional one-click `cloudflared` public URL for iPads / collaborators.
 
-1. Open [`notebooks/Prompt_DJ_MRT2.ipynb`](notebooks/Prompt_DJ_MRT2.ipynb) in Google Colab (once pushed to GitHub, link directly via `https://colab.research.google.com/github/<ORG>/lyria-rt-migration/blob/main/notebooks/Prompt_DJ_MRT2.ipynb`).
+1. Click the **Open in Colab** badge above (or open [`notebooks/Prompt_DJ_MRT2.ipynb`](notebooks/Prompt_DJ_MRT2.ipynb)).
 2. Select **Runtime → Change runtime type → T4 GPU** (or **L4 GPU** for `mrt2_base`).
 3. Click **Runtime → Run all** (Cell 2 verifies `RTF < 1.0` on your GPU; Cell 3 launches Prompt DJ).
 
-### 2. Modal (Serverless L4/T4 GPU — $0/month inside $30/mo Free Tier)
+### 2. Modal (Serverless L4/T4 GPU — Free inside 30 USD/mo Starter Tier)
 Scales to zero after 3 minutes of inactivity (`$0` idle), persists checkpoints and the XLA compilation cache in a `modal.Volume`, and serves native WebSockets over HTTPS.
 
 ```bash
@@ -32,7 +34,10 @@ MRT_MODEL_SIZE=mrt2_small MRT_GPU=T4 ./deploy/modal/deploy.sh
 uvx modal run deploy/modal/modal_app.py
 ```
 
-### 3. Google Cloud Run (NVIDIA L4 GPU, Scale-to-Zero — ~$0.85/hr active, $0 idle)
+### 3. Google Cloud Run (NVIDIA L4 GPU, Scale-to-Zero — ~0.85 USD/hr active, $0 idle)
+[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https://github.com/magenta/lyria-rt-migration)
+[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/magenta/lyria-rt-migration)
+
 Ideal for persistent team endpoints and academic collaborations (e.g., UCSF CHIME using [Google Cloud Research Credits](https://edu.google.com/programs/credits/research/) + GCP HIPAA/BAA). No local Docker required — builds remotely via Cloud Build and pre-bakes weights for fast cold boots.
 
 ```bash
@@ -46,7 +51,7 @@ GCP_PROJECT=your-gcp-project MRT_MODEL_SIZE=mrt2_base ./deploy/cloudrun/deploy.s
 GCP_PROJECT=your-gcp-project APP_ACCESS_TOKEN="$(openssl rand -hex 24)" ./deploy/cloudrun/deploy.sh
 ```
 
-*(Once hosted on GitHub, you can also attach a **Run on Google Cloud** button pointing at `app.json` + `Dockerfile`: `https://deploy.cloud.run?git_repo=https://github.com/<ORG>/lyria-rt-migration`.)*
+> **Note on the Cloud Run button:** `deploy.cloud.run` reads `app.json` + `Dockerfile`; after it opens Cloud Shell, make sure GPU attachment (`--gpu=1 --gpu-type=nvidia-l4 --no-gpu-zonal-redundancy`) is enabled, or run `./deploy/cloudrun/deploy.sh` directly in Cloud Shell for guaranteed L4 provisioning.
 
 ---
 
