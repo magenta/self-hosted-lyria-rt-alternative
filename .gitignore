@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+
+# Model weights & caches
+.cache/
+checkpoints/
+resources/
+jax_cache/
+*.safetensors
+*.tflite
+*.wav
+
+# Environment & local secrets
+.env
+.env.local
+.modal.toml
+
+# OS / Editors
+.DS_Store
+.vscode/
+.idea/

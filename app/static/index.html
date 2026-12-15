@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prompt DJ — Magenta RealTime 2</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">Prompt DJ</h1>
+          <p class="brand-sub">Magenta RealTime 2 · Live Streaming Replacement for Lyria RealTime</p>
+        </div>
+      </div>
+
+      <div class="telemetry-bar" aria-live="polite">
+        <span id="conn-badge" class="pill pill-muted">Disconnected</span>
+        <span id="model-badge" class="pill pill-info">Loading...</span>
+        <span id="gpu-badge" class="pill pill-muted">GPU: --</span>
+        <span id="rtf-badge" class="pill pill-muted">RTF: --</span>
+        <span id="buf-badge" class="pill pill-muted">Buf: 0 ms</span>
+      </div>
+    </header>
+
+    <section class="transport-panel">
+      <div class="transport-left">
+        <button id="play-btn" class="btn btn-primary" type="button">
+          <span id="play-btn-label">Play</span>
+        </button>
+        <button id="reset-btn" class="btn btn-ghost" type="button" title="Reset model musical context">
+          Reset Context
+        </button>
+        <button id="clear-btn" class="btn btn-ghost" type="button" title="Mute all prompt weights">
+          Zero All
+        </button>
+        <button id="add-pad-btn" class="btn btn-ghost" type="button">
+          + Add Prompt
+        </button>
+      </div>
+
+      <div class="transport-right">
+        <label class="volume-wrap" for="volume-slider">
+          <span class="volume-label">Vol</span>
+          <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="0.85">
+        </label>
+        <canvas id="visualizer" class="visualizer" width="240" height="44" aria-label="Live audio spectrum"></canvas>
+      </div>
+    </section>
+
+    <div id="status-banner" class="banner banner-hidden" role="status"></div>
+
+    <main>
+      <div id="pad-grid" class="pad-grid" aria-label="Prompt DJ interactive pads"></div>
+    </main>
+
+    <footer class="footer">
+      <span>Drag any dial vertically (or scroll / use slider) to blend musical styles in real time.</span>
+      <span id="perf-detail" class="footer-mono">48 kHz Stereo · 40 ms frames</span>
+    </footer>
+  </div>
+
+  <!-- Optional in-memory access token modal (only shown if server requires auth) -->
+  <div id="auth-modal" class="modal modal-hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="modal-card">
+      <h2 id="auth-title">Access Token Required</h2>
+      <p>This Prompt DJ instance is protected by an access token. It is kept only in memory for this tab.</p>
+      <form id="auth-form">
+        <input id="auth-input" type="password" placeholder="Enter access token" autocomplete="off" required>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary">Connect</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

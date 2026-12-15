@@ -1,0 +1,49 @@
+# Declarative Cloud Run service definition (NVIDIA L4, scale-to-zero).
+# Replace YOUR_PROJECT and YOUR_REGION, then apply with:
+#   gcloud run services replace deploy/cloudrun/service.yaml --region=us-central1
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: mrt2-prompt-dj
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "3"
+        run.googleapis.com/gpu-zonal-redundancy-disabled: "true"
+        run.googleapis.com/startup-cpu-boost: "true"
+    spec:
+      containerConcurrency: 16
+      timeoutSeconds: 3600
+      nodeSelector:
+        run.googleapis.com/accelerator: nvidia-l4
+      containers:
+        - image: us-central1-docker.pkg.dev/YOUR_PROJECT/prompt-dj/mrt2-prompt-dj:mrt2_small
+          ports:
+            - containerPort: 8080
+          env:
+            - name: MRT_MODEL_SIZE
+              value: "mrt2_small"
+            - name: MRT_CHUNK_FRAMES
+              value: "5"
+            - name: MRT_DTYPE
+              value: "auto"
+            - name: MRT_CAST_PARAMS
+              value: "1"
+            - name: MAX_CONCURRENT_STREAMS
+              value: "1"
+          resources:
+            limits:
+              cpu: "4"
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 60

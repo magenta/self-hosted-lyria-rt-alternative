@@ -1,0 +1,28 @@
+{
+  "name": "magenta-rt2-prompt-dj",
+  "description": "One-click Prompt DJ live music streaming powered by Magenta RealTime 2 (MRT2) on Google Cloud Run with NVIDIA L4 GPUs.",
+  "env": {
+    "MRT_MODEL_SIZE": {
+      "description": "MRT2 model variant: mrt2_small (230M, fastest) or mrt2_base (2.4B, highest quality)",
+      "value": "mrt2_small",
+      "required": true
+    },
+    "MRT_CHUNK_FRAMES": {
+      "description": "40ms frames per streamed chunk (5 = 200ms)",
+      "value": "5",
+      "required": false
+    },
+    "APP_ACCESS_TOKEN": {
+      "description": "Optional shared bearer token to protect the web UI and WebSocket API (recommended for shared deployments)",
+      "value": "",
+      "required": false
+    }
+  },
+  "options": {
+    "allow-unauthenticated": true,
+    "memory": "24Gi",
+    "cpu": "4",
+    "concurrency": 16,
+    "timeout": 3600
+  }
+}
