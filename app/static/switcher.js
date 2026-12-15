@@ -1,17 +1,22 @@
 /**
- * App + model switcher shown on every page served by the MRT2 server: our
- * PromptDJ MIDI (/) and the Lyria RealTime demo apps (/apps/<name>/).
+ * Shared app bar on every page served by the MRT2 server: an app switcher
+ * (PromptDJ MIDI at / and the Lyria RealTime demo apps at /apps/<name>/) and
+ * the MRT2 model picker.
  *
  * Self-contained (Shadow DOM, external stylesheet) so it works under the
  * strict Content-Security-Policy and never clashes with an app's own styles.
+ *
+ * Model changes: on the Lyria apps the bar asks the server to switch this
+ * browser's sessions (POST /api/model). The page at / registers
+ * `window.mrt2ModelHandler` to switch over its own stream instead, and keeps
+ * the picker in sync with `mrt2:models` events.
  */
 (() => {
   if (window.top !== window || document.querySelector('mrt2-switcher')) return;
 
   const APPS = [
-    { path: '/', name: 'PromptDJ MIDI', note: 'Magenta RT edition', short: 'PromptDJ MIDI · MRT' },
+    { path: '/', name: 'PromptDJ MIDI', note: 'knobs + MIDI controllers' },
     { path: '/apps/promptdj/', name: 'PromptDJ', note: 'text prompts + settings' },
-    { path: '/apps/promptdj-midi/', name: 'PromptDJ MIDI', note: 'original Lyria app', short: 'PromptDJ MIDI · original' },
     { path: '/apps/prompt-dj-kaoss/', name: 'Prompt DJ Kaoss', note: 'XY pad' },
     { path: '/apps/lyria-snake/', name: 'Lyria Snake', note: 'game' },
   ];
@@ -19,10 +24,10 @@
   const MODEL_COOKIE = 'mrt_model';
   const here = location.pathname.endsWith('/') ? location.pathname : `${location.pathname}/`;
   const current = APPS.find((a) => a.path === here) || APPS[0];
-  // Our own UI has a model picker built in; the Lyria apps get one here.
-  const showModels = current.path !== '/';
+  const isMainUi = current.path === '/'; // Shows its own warm-up progress.
 
   const host = document.createElement('mrt2-switcher');
+  host.dataset.app = current.path.split('/').filter(Boolean).pop() || 'main';
   const root = host.attachShadow({ mode: 'open' });
 
   /** Tiny DOM builder (no innerHTML anywhere). */
@@ -35,12 +40,9 @@
   const SVG = 'http://www.w3.org/2000/svg';
 
   const nav = el('nav', { class: 'apps' });
-  const select = el('select', { 'aria-label': 'MRT2 model' });
-  const modelRow = el('label', { class: 'model hidden' }, [el('span', {}, ['Model']), select]);
   const panel = el('div', { class: 'panel hidden', role: 'menu', 'aria-label': 'Apps' }, [
     el('div', { class: 'title' }, ['Magenta RealTime apps']),
     nav,
-    modelRow,
     el('div', { class: 'foot' }, ['Self-hosted Magenta RealTime 2 · Lyria RealTime-compatible API']),
   ]);
   const toast = el('div', { class: 'toast hidden', role: 'status', 'aria-live': 'polite' });
@@ -50,14 +52,18 @@
   ], SVG);
   const pill = el('button', {
     class: 'pill', type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
-    title: 'Switch app or model',
+    title: 'Switch app',
   }, [icon, label]);
+  const select = el('select', {
+    class: 'model-select hidden', 'aria-label': 'Magenta RealTime 2 model',
+    title: 'Magenta RealTime 2 model',
+  });
   root.append(
     el('link', { rel: 'stylesheet', href: '/static/switcher.css' }),
-    el('div', { class: 'wrap' }, [panel, toast, pill]),
+    el('div', { class: 'wrap' }, [panel, toast, el('div', { class: 'bar' }, [pill, select])]),
   );
-  label.textContent = current.short || current.name;
-  // Show the name briefly, then shrink to an icon so it never covers the app.
+  label.textContent = current.name;
+  // Show the app name briefly, then shrink to an icon so it never covers the app.
   setTimeout(() => pill.classList.add('collapsed'), 4000);
 
   for (const app of APPS) {
@@ -100,6 +106,35 @@
     return match ? decodeURIComponent(match[1]) : null;
   }
 
+  function writeCookie(name, value) {
+    document.cookie = `${name}=${encodeURIComponent(value)}; path=/; max-age=31536000; samesite=lax`;
+  }
+
+  /** Fill the picker; it stays hidden unless the server offers several models. */
+  function renderModels(models, value) {
+    if (!models || models.length < 2) {
+      select.classList.add('hidden');
+      return;
+    }
+    if ([...select.options].map((o) => o.value).join() !== models.join()) {
+      select.replaceChildren(...models.map((name) => {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = MODEL_LABELS[name] || name;
+        return opt;
+      }));
+    }
+    if (value && models.includes(value)) select.value = value;
+    select.classList.remove('hidden');
+  }
+
+  // The page at / reports its models and choice (it may need an access token
+  // to read /api/status, which this script doesn't have).
+  window.addEventListener('mrt2:models', (ev) => {
+    const detail = ev.detail || {};
+    renderModels(detail.models, detail.value);
+  });
+
   const shortName = (m) => (MODEL_LABELS[m] || m).replace(/ \(.*\)$/, '');
   let pollTimer = null;
 
@@ -137,6 +172,11 @@
 
   select.addEventListener('change', async () => {
     const name = select.value;
+    writeCookie(MODEL_COOKIE, name);
+    if (typeof window.mrt2ModelHandler === 'function') {
+      window.mrt2ModelHandler(name); // The page switches its own stream.
+      return;
+    }
     try {
       const resp = await fetch('/api/model', {
         method: 'POST',
@@ -150,24 +190,9 @@
     }
   });
 
-  async function initModels(info) {
-    if (!showModels || !info) return;
-    const models = info.models ? Object.keys(info.models) : [];
-    if (models.length < 2) return;
-    for (const name of models) {
-      const opt = document.createElement('option');
-      opt.value = name;
-      opt.textContent = MODEL_LABELS[name] || name;
-      select.appendChild(opt);
-    }
-    const chosen = readCookie(MODEL_COOKIE);
-    select.value = models.includes(chosen) ? chosen : info.default_model;
-    modelRow.classList.remove('hidden');
-  }
-
   /** Cold start (GPU scaled to zero): say why the app is waiting. */
   async function watchWarmup(info, shown = false) {
-    if (!showModels) return; // Our own UI shows warm-up progress itself.
+    if (isMainUi) return;
     if (info && info.ready) {
       if (shown) showToast('Magenta RealTime 2 is ready. Press play.');
       return;
@@ -193,7 +218,11 @@
     } catch (_e) {
       return; // Status unavailable (e.g. auth required): stay minimal.
     }
-    initModels(info);
+    if (info && info.models && !select.options.length) {
+      const models = Object.keys(info.models);
+      const chosen = readCookie(MODEL_COOKIE);
+      renderModels(models, models.includes(chosen) ? chosen : info.default_model);
+    }
     watchWarmup(info);
   }
 

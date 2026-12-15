@@ -7,13 +7,12 @@ Lyria RealTime API:
 | App | Path | What it is |
 | :--- | :--- | :--- |
 | PromptDJ | `/apps/promptdj/` | Text prompts with weight sliders, plus temperature / guidance / top-k settings |
-| PromptDJ MIDI | `/apps/promptdj-midi/` | The original 4×4 knob grid with MIDI CC mapping |
 | Prompt DJ Kaoss | `/apps/prompt-dj-kaoss/` | Kaoss-pad style XY surface blending four prompts |
 | Lyria Snake | `/apps/lyria-snake/` | Snake game that steers the music as you eat genres |
 
-The server's own PromptDJ MIDI (at `/`, in `app/static/`) adds a model picker,
-warm-up progress and an HTTP fallback. Every page has a switcher in the bottom
-left corner to jump between apps and (on the apps above) pick the MRT2 model.
+PromptDJ MIDI lives at `/` (in `app/static/`): a re-creation of the Lyria app
+with warm-up progress and an HTTP fallback. Every page has the same bar in the
+bottom-left corner to jump between apps and pick the MRT2 model.
 
 ## How they connect
 

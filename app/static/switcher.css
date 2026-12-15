@@ -20,6 +20,31 @@
   display: none !important;
 }
 
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Same look as the original PromptDJ MIDI app's selects. */
+.model-select {
+  font: inherit;
+  font-weight: 600;
+  padding: 5px 6px;
+  border: none;
+  border-radius: 4px;
+  background: #fff;
+  color: #000;
+  cursor: pointer;
+  outline: none;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+
+.model-select:focus-visible {
+  outline: 2px solid #8ab4f8;
+  outline-offset: 1px;
+}
+
 .pill {
   display: inline-flex;
   align-items: center;
@@ -116,30 +141,6 @@
   white-space: nowrap;
 }
 
-.model {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 8px 8px 2px;
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
-}
-
-.model span {
-  color: rgba(255, 255, 255, 0.7);
-}
-
-.model select {
-  font: inherit;
-  padding: 4px 6px;
-  border: none;
-  border-radius: 4px;
-  background: #fff;
-  color: #000;
-  cursor: pointer;
-}
-
 .foot {
   margin-top: 8px;
   padding: 0 6px;
@@ -151,4 +152,9 @@
   max-width: 300px;
   padding: 9px 12px;
   line-height: 1.35;
+}
+
+/* Lyria Snake: sit just below the sidebar's "WASD or Arrows" hint. */
+:host([data-app='lyria-snake']) {
+  bottom: 4px;
 }

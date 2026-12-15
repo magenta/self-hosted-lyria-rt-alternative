@@ -6,7 +6,7 @@ resetContext) and stream 48 kHz stereo 16-bit PCM, base64-encoded, like Lyria:
 
 * `/api/live-ws`: the protocol of AI Studio's `genaiProxy.ts`, the drop-in
   `@google/genai` shim used by apps exported from AI Studio Build (PromptDJ,
-  PromptDJ MIDI, ...). Those apps run against this server unchanged.
+  Prompt DJ Kaoss, ...). Those apps run against this server unchanged.
 * `/ws/music`: the simpler protocol of the Lyria Snake demo's own server.
 
 Lyria `musicGenerationConfig` maps onto MRT2 where an equivalent exists:

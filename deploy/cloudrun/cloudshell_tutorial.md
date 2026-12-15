@@ -43,8 +43,8 @@ MRT_MODELS=mrt2_small ./deploy/cloudrun/deploy.sh
 ## Open Prompt DJ
 
 Open the URL printed at the end and press play. The switcher in the bottom-left
-corner opens the original Lyria RealTime apps (PromptDJ, PromptDJ MIDI, Prompt DJ
-Kaoss, Lyria Snake), now running on your server. After a period of inactivity
+corner switches between the apps (PromptDJ MIDI, PromptDJ, Prompt DJ Kaoss, Lyria
+Snake) and the model (MRT2 Small or Base). After a period of inactivity
 the GPU scales to zero; the next visit cold-starts it (about 1-2 minutes, the
 page shows progress).
 

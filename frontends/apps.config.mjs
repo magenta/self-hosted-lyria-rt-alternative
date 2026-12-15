@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-export const APPS = ['promptdj', 'promptdj-midi', 'prompt-dj-kaoss', 'lyria-snake'];
+export const APPS = ['promptdj', 'prompt-dj-kaoss', 'lyria-snake'];
 export const OUT_ROOT = path.resolve(here, '../app/static/apps');
 
 function mrt2Html() {

@@ -5,8 +5,8 @@
 One command deploys your own server to **Google Cloud Run with an NVIDIA L4 GPU** that scales to zero (\$0 when idle). Another [runs it locally](#run-it-locally) on an Apple Silicon Mac or an NVIDIA PC. Either way you get:
 
 - **PromptDJ MIDI** (at `/`): a 4×4 grid of weighted prompt knobs with glowing halos, color-blended background, MIDI CC mapping, and a single play/pause button. Audio streams continuously as 48 kHz stereo over a WebSocket while you blend styles in real time.
-- **The original Lyria RealTime demo apps**, unchanged: PromptDJ, PromptDJ MIDI, Prompt DJ Kaoss and Lyria Snake ([details](#apps--lyria-realtime-compatibility)). A switcher in the bottom-left corner jumps between them.
-- **A model picker** to switch between `mrt2_small` (fast) and `mrt2_base` (higher fidelity) on the same GPU, mid-song.
+- **The original Lyria RealTime demo apps**, unchanged: PromptDJ, Prompt DJ Kaoss and Lyria Snake ([details](#apps--lyria-realtime-compatibility)).
+- **A model picker on every app** (bottom-left, next to the app switcher) to switch between `mrt2_small` (fast) and `mrt2_base` (higher fidelity) on the same GPU, mid-song.
 - **A Lyria RealTime-compatible WebSocket API**, so other apps built on `ai.live.music.connect()` can move over too.
 
 | Verified on Cloud Run (NVIDIA L4, bfloat16, `mrt2_small` unless noted) | |
@@ -15,7 +15,7 @@ One command deploys your own server to **Google Cloud Run with an NVIDIA L4 GPU*
 | Cold start (scale from zero → model ready) | ~1 min (page loads immediately and shows warm-up progress) |
 | Press play → first audio (warm instance) | < 0.5 s |
 | Style-change latency | ~1–2 s (≈1 s jitter buffer + model transition) |
-| Lyria RealTime apps (PromptDJ, PromptDJ MIDI, Kaoss, Snake) | Stream from the L4 unchanged; first audio ~0.25–0.5 s |
+| Lyria RealTime apps (PromptDJ, Kaoss, Snake) | Stream from the L4 unchanged; first audio ~0.25–0.5 s |
 | Switch to `mrt2_base` in the app | Loads in ~45 s on the same L4 while music keeps playing; 37 ms/frame (RTF 0.93) |
 | Cost | ~\$1/hr while listening, \$0 when scaled to zero ([details](#cost)) |
 
@@ -91,17 +91,16 @@ Options: `MRT_MODEL_SIZE=mrt2_base` (start on the 2.4B model), `MRT_MODELS=mrt2_
 
 ## Apps & Lyria RealTime compatibility
 
-Every page has a switcher in the bottom-left corner:
+Every page has the same bar in the bottom-left corner: an app switcher and the model picker.
 
 | App | URL | Notes |
 | :--- | :--- | :--- |
-| PromptDJ MIDI (Magenta RT edition) | `/` | Built-in model picker, warm-up progress, HTTP fallback for proxies |
+| PromptDJ MIDI | `/` | Knob grid + MIDI CC mapping (a re-creation of the Lyria app with warm-up progress and an HTTP fallback for proxies) |
 | PromptDJ | `/apps/promptdj/` | Text prompts + temperature / guidance / top-k settings |
-| PromptDJ MIDI (original) | `/apps/promptdj-midi/` | The AI Studio app, unchanged |
 | Prompt DJ Kaoss | `/apps/prompt-dj-kaoss/` | XY pad |
 | Lyria Snake | `/apps/lyria-snake/` | Game that steers the music |
 
-The four `/apps/` are the original AI Studio sources ([`frontends/`](frontends/README.md)) with no code changes. AI Studio apps reach the Lyria RealTime API through `genaiProxy.ts`, a `@google/genai` shim that tunnels `ai.live.music.connect()` over a same-origin WebSocket (`/api/live-ws`); this server implements that protocol on top of MRT2 ([`app/lyria_compat.py`](app/lyria_compat.py)), plus Lyria Snake's own `/ws/music` protocol. The model picker in the switcher applies to these apps (it switches live sessions mid-stream, like the one built into `/`).
+The three `/apps/` are the original AI Studio sources ([`frontends/`](frontends/README.md)) with no code changes. AI Studio apps reach the Lyria RealTime API through `genaiProxy.ts`, a `@google/genai` shim that tunnels `ai.live.music.connect()` over a same-origin WebSocket (`/api/live-ws`); this server implements that protocol on top of MRT2 ([`app/lyria_compat.py`](app/lyria_compat.py)), plus Lyria Snake's own `/ws/music` protocol. The model picker switches live sessions mid-stream on every app, and the choice is remembered per browser.
 
 How Lyria RealTime's settings map onto MRT2:
 

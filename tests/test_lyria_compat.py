@@ -296,9 +296,11 @@ def test_browser_cookie_and_app_csp():
     assert "mrt_cid=" in r.headers["set-cookie"] and "httponly" in r.headers["set-cookie"].lower()
     assert "unsafe-inline" not in r.headers["Content-Security-Policy"]
     assert "set-cookie" not in client.get("/api/status").headers
+    moved = client.get("/apps/promptdj-midi/", follow_redirects=False)
+    assert moved.status_code == 301 and moved.headers["location"] == "/"
     if not (APPS_DIR / "promptdj" / "index.html").exists():
       pytest.skip("frontends not built (cd frontends && npm install && npm run build)")
-    for app in ("promptdj", "promptdj-midi", "prompt-dj-kaoss", "lyria-snake"):
+    for app in ("promptdj", "prompt-dj-kaoss", "lyria-snake"):
       page = client.get(f"/apps/{app}/")
       assert page.status_code == 200 and "/static/switcher.js" in page.text
       csp = page.headers["Content-Security-Policy"]

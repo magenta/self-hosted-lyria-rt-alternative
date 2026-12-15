@@ -124,7 +124,6 @@
   const statusEl = $('status');
   const midiBtn = $('midi-btn');
   const midiSelect = $('midi-select');
-  const modelSelect = $('model-select');
   const authModal = $('auth-modal');
   const authForm = $('auth-form');
   const authInput = $('auth-input');
@@ -726,7 +725,7 @@
       }
       if (msg.type === 'ready') {
         serverInfo = { ...serverInfo, ...msg };
-        renderModelSelect();
+        syncModelPicker();
         renderStatus();
       } else if (msg.type === 'telemetry') {
         lastRtf = msg.rtf;
@@ -895,7 +894,7 @@
 
     serverInfo = info;
     serverReady = Boolean(info.ready);
-    renderModelSelect();
+    syncModelPicker();
     renderStatus();
 
     if (info.ready) {
@@ -925,30 +924,22 @@
     return name === 'mrt2_base' ? 'MRT2 Base' : 'MRT2 Small';
   }
 
-  function renderModelSelect() {
+  /**
+   * The model picker lives in the app bar shared by every frontend
+   * (/static/switcher.js); keep it showing this server's models and our choice.
+   */
+  function syncModelPicker() {
     const models = serverInfo && serverInfo.models ? Object.keys(serverInfo.models) : [];
     if (desiredModel && models.length && !models.includes(desiredModel)) desiredModel = null;
-    if (models.length < 2) {
-      modelSelect.classList.add('hidden');
-      return;
-    }
-    if ([...modelSelect.options].map((o) => o.value).join() !== models.join()) {
-      modelSelect.replaceChildren();
-      for (const name of models) {
-        const opt = document.createElement('option');
-        opt.value = name;
-        opt.textContent = MODEL_LABELS[name] || name;
-        modelSelect.appendChild(opt);
-      }
-    }
-    modelSelect.value = desiredModel || activeModel || serverInfo.default_model;
-    modelSelect.classList.remove('hidden');
+    window.dispatchEvent(new CustomEvent('mrt2:models', {
+      detail: { models, value: desiredModel || activeModel || (serverInfo && serverInfo.default_model) },
+    }));
   }
 
   function setActiveModel(name) {
     if (name === activeModel) return;
     activeModel = name;
-    renderModelSelect();
+    syncModelPicker();
     renderStatus();
   }
 
@@ -974,7 +965,7 @@
         if (status && status.error) {
           showToast(`Could not load ${shortModelName(wanted)}: ${status.error}`);
           desiredModel = activeModel;
-          renderModelSelect();
+          syncModelPicker();
           return;
         }
         if (status) {
@@ -994,8 +985,10 @@
     modelPollTimer = setTimeout(pollModelStatus, 2000);
   }
 
-  modelSelect.addEventListener('change', () => {
-    desiredModel = modelSelect.value;
+  // Called by the shared app bar's model picker (switcher.js) on this page, so
+  // the switch happens on this page's own stream.
+  window.mrt2ModelHandler = (name) => {
+    desiredModel = name;
     writeCookie(MODEL_COOKIE, desiredModel, 365 * 24 * 3600);
     sendControl({ type: 'model', model: desiredModel });
     const status = serverInfo && serverInfo.models && serverInfo.models[desiredModel];
@@ -1004,7 +997,7 @@
       return;
     }
     pollModelStatus();
-  });
+  };
 
   // ---------------------------------------------------------------------------
   // Access token (only when the server sets APP_ACCESS_TOKEN)

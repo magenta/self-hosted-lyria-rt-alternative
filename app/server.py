@@ -20,7 +20,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import HTTPConnection
 import uvicorn
@@ -246,6 +246,13 @@ def create_app(
     return response
 
   app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+  @app.get("/apps/promptdj-midi/", include_in_schema=False)
+  @app.get("/apps/promptdj-midi", include_in_schema=False)
+  async def promptdj_midi_moved():
+    # PromptDJ MIDI is served at / (an earlier build also bundled the original).
+    return RedirectResponse("/", status_code=301)
+
   if APPS_DIR.is_dir():
     # Lyria RealTime demo apps (frontends/), built to talk to /api/live-ws.
     app.mount("/apps", StaticFiles(directory=str(APPS_DIR), html=True), name="apps")
@@ -353,7 +360,7 @@ def create_app(
 
   @app.websocket("/api/live-ws")
   async def lyria_genai_proxy(websocket: WebSocket):
-    """AI Studio genaiProxy protocol (PromptDJ, PromptDJ MIDI, Kaoss, ...)."""
+    """AI Studio genaiProxy protocol (PromptDJ, Prompt DJ Kaoss, ...)."""
     await serve_lyria_session(websocket, GenaiProxyProtocol(), lyria_ctx)
 
   @app.websocket("/ws/music")

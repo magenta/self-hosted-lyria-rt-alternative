@@ -10,7 +10,7 @@
 #   image as Cloud Run. Needs Docker + the NVIDIA Container Toolkit.
 #
 # Then open http://127.0.0.1:8080 (the script opens it for you). All the apps
-# (PromptDJ, PromptDJ MIDI, Kaoss, Snake) are in the switcher at the bottom left.
+# (PromptDJ MIDI, PromptDJ, Kaoss, Snake) and the model picker are at the bottom left.
 #
 # Optional environment variables:
 #   MRT_MODEL_SIZE  Model loaded at startup: mrt2_small (default) | mrt2_base
