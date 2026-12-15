@@ -1,18 +1,23 @@
 # Cloud Build pipeline used by deploy/cloudrun/deploy.sh.
 #
-# - Reuses the previously pushed image as a layer cache, so redeploys only
-#   rebuild the small application layer (CUDA/JAX + weights layers are reused).
-# - Optionally runs the real MRT2 engine on CPU inside the new image
-#   (_SMOKE_TEST=1) before pushing, to catch dependency/API breakage early.
+# 1. runtime: the slow part (CUDA/JAX dependencies + model weights, 10-20 GB)
+#    is built once per dependency/model set and pushed as _RUNTIME_IMAGE, a
+#    content-hash tag computed by deploy.sh. When it already exists this step
+#    just pulls it, so redeploys never rebuild or re-push those layers.
+# 2. build: the server code (Dockerfile `app` stage) on top of the runtime
+#    image; only these small layers are pushed.
+# 3. smoke-test: optionally runs the real MRT2 engine on CPU inside the new
+#    image (_SMOKE_TEST=1) before pushing, to catch dependency/API breakage.
 #
 # Manual usage:
-#   gcloud builds submit . --config=deploy/cloudrun/cloudbuild.yaml \
-#     --substitutions=_IMAGE=us-central1-docker.pkg.dev/PROJECT/prompt-dj/mrt2-prompt-dj:mrt2_small
+#   gcloud builds submit . --config=deploy/cloudrun/cloudbuild.yaml --substitutions=\
+#   _IMAGE=us-central1-docker.pkg.dev/PROJECT/prompt-dj/mrt2-prompt-dj:mrt2_small,\
+#   _RUNTIME_IMAGE=us-central1-docker.pkg.dev/PROJECT/prompt-dj/mrt2-runtime:v1
 
 substitutions:
   _IMAGE: ''
-  # Extra image to reuse layers from (e.g. the single-model image when adding
-  # models to the picker). Defaults to _IMAGE itself.
+  _RUNTIME_IMAGE: ''
+  # Optional extra layer cache for building a new runtime image.
   _CACHE_IMAGE: ''
   _MODEL_SIZE: mrt2_small
   # Models offered in the in-app picker, semicolon separated ("" = just _MODEL_SIZE).
@@ -21,18 +26,7 @@ substitutions:
   _SMOKE_TEST: '0'
 
 steps:
-  - id: pull-cache
-    name: gcr.io/cloud-builders/docker
-    entrypoint: bash
-    args:
-      - -c
-      - |
-        docker pull "${_IMAGE}" || echo "No cached ${_IMAGE} yet."
-        if [ -n "${_CACHE_IMAGE}" ]; then
-          docker pull "${_CACHE_IMAGE}" || echo "No cached ${_CACHE_IMAGE} yet."
-        fi
-
-  - id: build
+  - id: runtime
     name: gcr.io/cloud-builders/docker
     entrypoint: bash
     env:
@@ -40,16 +34,39 @@ steps:
     args:
       - -c
       - |
-        CACHE_ARGS="--cache-from=${_IMAGE}"
-        if [ -n "${_CACHE_IMAGE}" ]; then CACHE_ARGS="$$CACHE_ARGS --cache-from=${_CACHE_IMAGE}"; fi
-        docker build \
+        set -e
+        if [ -z "${_RUNTIME_IMAGE}" ]; then
+          echo "Set the _RUNTIME_IMAGE substitution (deploy.sh computes it)." >&2
+          exit 1
+        fi
+        if docker pull "${_RUNTIME_IMAGE}"; then
+          echo "Reusing runtime image ${_RUNTIME_IMAGE}."
+          exit 0
+        fi
+        echo "Building runtime image ${_RUNTIME_IMAGE} (dependencies + weights)..."
+        CACHE_ARGS=""
+        for ref in "${_IMAGE}" "${_CACHE_IMAGE}"; do
+          if [ -n "$$ref" ]; then CACHE_ARGS="$$CACHE_ARGS --cache-from=$$ref"; fi
+        done
+        docker build --target=runtime \
           --build-arg=MRT_MODEL_SIZE=${_MODEL_SIZE} \
           --build-arg="MRT_MODELS=${_MODELS}" \
           --build-arg=PREFETCH_WEIGHTS=${_PREFETCH_WEIGHTS} \
           --build-arg=BUILDKIT_INLINE_CACHE=1 \
           $$CACHE_ARGS \
-          --tag=${_IMAGE} \
+          --tag="${_RUNTIME_IMAGE}" \
           .
+        docker push "${_RUNTIME_IMAGE}"
+
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    env:
+      - DOCKER_BUILDKIT=1
+    args:
+      - build
+      - --build-arg=BASE_IMAGE=${_RUNTIME_IMAGE}
+      - --tag=${_IMAGE}
+      - .
 
   - id: smoke-test
     name: gcr.io/cloud-builders/docker

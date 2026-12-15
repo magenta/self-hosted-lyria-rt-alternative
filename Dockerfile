@@ -1,16 +1,25 @@
 # syntax=docker/dockerfile:1
 # Production GPU container for Google Cloud Run (NVIDIA L4) and local Docker.
 #
-# Layers are ordered from least to most frequently changed so Cloud Build can
-# reuse the multi-GB CUDA/JAX and model-weight layers between deploys
-# (see deploy/cloudrun/cloudbuild.yaml, which builds with --cache-from).
+# Two stages:
+#   runtime  Python/CUDA/JAX dependencies + model weights (~10-20 GB, slow to
+#            build and push, rarely changes).
+#   app      The server code on top (small, changes often).
+# A plain `docker build .` builds both. Cloud Build (deploy/cloudrun/cloudbuild.yaml)
+# builds `--target=runtime` once per dependency/model set, pushes it under a
+# content-hash tag, and later builds only the app stage on top of it with
+# `--build-arg BASE_IMAGE=<that image>`, so redeploys never rebuild or re-push
+# the multi-GB layers.
 #
 # Defaults to `mrt2_small` (230M, ~1.7 GB of assets) baked into the image for
 # fast scale-to-zero cold starts. For `mrt2_base` (2.4B, ~10.4 GB of assets):
 #   --build-arg MRT_MODEL_SIZE=mrt2_base
+# Add models to the in-app picker with --build-arg MRT_MODELS="mrt2_small;mrt2_base".
 # Pass --build-arg PREFETCH_WEIGHTS=0 to download weights at container start.
 
-FROM python:3.12-slim
+ARG BASE_IMAGE=runtime
+
+FROM python:3.12-slim AS runtime
 
 ARG MRT_MODEL_SIZE=mrt2_small
 ARG PREFETCH_WEIGHTS=1
@@ -71,6 +80,7 @@ RUN if [ "${PREFETCH_WEIGHTS}" = "1" ] && [ -n "${MRT_MODELS}" ]; then \
 ENV MRT_MODELS=${MRT_MODELS}
 
 # 3) Application code (small; changes most often).
+FROM ${BASE_IMAGE} AS app
 COPY app /app/app
 COPY scripts /app/scripts
 

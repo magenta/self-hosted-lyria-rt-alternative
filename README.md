@@ -32,7 +32,7 @@ Click **Open in Cloud Shell** (it clones this repo and opens a step-by-step tuto
 GCP_PROJECT=your-gcp-project ./deploy/cloudrun/deploy.sh
 ```
 
-The script enables the required APIs, builds the image remotely with Cloud Build (no local Docker; ~10–15 min the first time, ~3 min when cached), deploys to Cloud Run, and waits until the GPU instance has warmed up. It prints the URL at the end.
+The script enables the required APIs, builds the image remotely with Cloud Build (no local Docker; ~20–30 min the first time while it bakes in the dependencies and weights, ~5 min for later deploys), deploys to Cloud Run, and waits until the GPU instance has warmed up. It prints the URL at the end.
 
 **Access options** (`ACCESS_MODE`):
 
@@ -119,7 +119,7 @@ Weighted prompts, `play`, `pause`, `stop` (pause + reset) and `resetContext` beh
 
 ## Cost
 
-Cloud Run bills a GPU instance for **every second it is running, including idle time**: about **\$1.05/hr** in `us-central1` (L4 GPU \$0.67 + the mandatory 4 vCPU \$0.26 + 16 GiB \$0.12). When scaled to zero it costs \$0, apart from a few cents a month for the stored image.
+Cloud Run bills a GPU instance for **every second it is running, including idle time**: about **\$1.05/hr** in `us-central1` (L4 GPU \$0.67 + the mandatory 4 vCPU \$0.26 + 16 GiB \$0.12). When scaled to zero it costs \$0, apart from storing the image in Artifact Registry (\$0.10/GB-month: roughly \$1–2/month with both models, less with `MRT_MODELS=mrt2_small`).
 
 What the kit does to keep the bill down:
 

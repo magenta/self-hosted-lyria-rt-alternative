@@ -100,6 +100,16 @@ for m in ${EXTRA_MODELS[@]+"${EXTRA_MODELS[@]}"}; do IMAGE_TAG="${IMAGE_TAG}-wit
 IMAGE_URI="${IMAGE_BASE}:${IMAGE_TAG}"
 # Reuse the CUDA/JAX layers of the single-model image when adding models.
 CACHE_IMAGE="${IMAGE_BASE}:${MODEL_SIZE}"
+# The slow part of the image (dependencies + weights) is built once per
+# dependency/model set and tagged by a hash of everything that goes into it.
+sha256_stdin() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }
+RUNTIME_HASH="$( {
+  sed -n '/^FROM .* AS runtime/,/^FROM .* AS app/p' "${REPO_ROOT}/Dockerfile"
+  cat "${REPO_ROOT}/pyproject.toml" "${REPO_ROOT}/app/__init__.py" \
+      "${REPO_ROOT}/app/config.py" "${REPO_ROOT}/app/assets.py"
+  echo "${MODEL_SIZE}|${MODEL_LIST}|${PREFETCH_WEIGHTS}"
+} | sha256_stdin | cut -c1-16)"
+RUNTIME_IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${IMAGE_REPO}/mrt2-runtime:${RUNTIME_HASH}"
 
 echo "=== Prompt DJ (Magenta RealTime 2) -> Cloud Run with NVIDIA L4 ==="
 echo "  Project:    ${PROJECT}"
@@ -137,12 +147,12 @@ fi
 if [[ "${SKIP_BUILD}" == "1" ]]; then
   echo "[3/5] SKIP_BUILD=1: reusing ${IMAGE_URI}"
 else
-  echo "[3/5] Building the GPU image with Cloud Build (first build ~5-10 min, cached afterwards)..."
+  echo "[3/5] Building the GPU image with Cloud Build (first build ~20-30 min, then ~5 min)..."
   gcloud builds submit "${REPO_ROOT}" \
     --project="${PROJECT}" \
     --region="${REGION}" \
     --config="${REPO_ROOT}/deploy/cloudrun/cloudbuild.yaml" \
-    --substitutions="_IMAGE=${IMAGE_URI},_CACHE_IMAGE=${CACHE_IMAGE},_MODEL_SIZE=${MODEL_SIZE},_MODELS=${MODEL_LIST},_PREFETCH_WEIGHTS=${PREFETCH_WEIGHTS},_SMOKE_TEST=${SMOKE_TEST}" \
+    --substitutions="_IMAGE=${IMAGE_URI},_RUNTIME_IMAGE=${RUNTIME_IMAGE},_CACHE_IMAGE=${CACHE_IMAGE},_MODEL_SIZE=${MODEL_SIZE},_MODELS=${MODEL_LIST},_PREFETCH_WEIGHTS=${PREFETCH_WEIGHTS},_SMOKE_TEST=${SMOKE_TEST}" \
     --quiet
 fi
 

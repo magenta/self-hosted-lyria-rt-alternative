@@ -22,7 +22,7 @@ gcloud config set project <walkthrough-project-id/>
 ```
 
 The script enables the needed APIs, builds the GPU image with Cloud Build
-(about 10-15 minutes the first time, cached afterwards), deploys it to Cloud Run
+(about 20-30 minutes the first time, ~5 minutes for later deploys), deploys it to Cloud Run
 with one L4 GPU, and waits until the model is warmed up.
 
 If your organization does not allow public (unauthenticated) services, use
