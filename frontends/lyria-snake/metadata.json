@@ -1,0 +1,9 @@
+{
+  "name": "Lyria Snake",
+  "description": "Play the game of snake with Lyria RT",
+  "requestFramePermissions": [],
+  "prompt": "",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

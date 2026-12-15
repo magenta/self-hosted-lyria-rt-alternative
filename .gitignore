@@ -27,3 +27,7 @@ jax_cache/
 .DS_Store
 .vscode/
 .idea/
+
+# Frontend build tooling (built apps live in app/static/apps/)
+frontends/node_modules/
+.venv-local*/

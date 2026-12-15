@@ -20,3 +20,5 @@ jax_cache/
 .DS_Store
 .vscode/
 .idea/
+frontends/node_modules/
+.venv-local*/

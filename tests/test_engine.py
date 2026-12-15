@@ -85,3 +85,64 @@ def test_assets_safe_dest_blocks_traversal(tmp_path: Path):
     _safe_dest(tmp_path, "../../etc/passwd")
   with pytest.raises(ValueError):
     _safe_dest(tmp_path, "/tmp/escape.bin")
+
+
+def test_backend_resolution(monkeypatch):
+  from app import engine as engine_mod  # pylint: disable=import-outside-toplevel
+
+  monkeypatch.setenv("MRT_BACKEND", "jax")
+  assert engine_mod.resolve_backend() == "jax"
+  monkeypatch.setenv("MRT_BACKEND", "mlx")
+  assert engine_mod.resolve_backend() == "mlx"
+  monkeypatch.setenv("MRT_BACKEND", "auto")
+  monkeypatch.setattr(engine_mod, "_mlx_available", lambda: False)
+  assert engine_mod.resolve_backend() == "jax"
+  monkeypatch.setattr(engine_mod, "_mlx_available", lambda: True)
+  assert engine_mod.resolve_backend() == "mlx"
+  monkeypatch.setenv("MRT_BACKEND", "tpu")
+  with pytest.raises(ValueError):
+    engine_mod.resolve_backend()
+
+
+def test_mlx_engine_conditioning_and_int16_conversion():
+  """MRT2MlxEngine._generate against a fake MagentaRTSystem (no MLX needed)."""
+  import concurrent.futures  # pylint: disable=import-outside-toplevel
+  from types import SimpleNamespace  # pylint: disable=import-outside-toplevel
+
+  from app.engine import DRUM_TOKENS_KEY, MRT2MlxEngine  # pylint: disable=import-outside-toplevel
+
+  calls = []
+
+  class FakeSystem:
+
+    def generate(self, conditioning, cfg_scales, temperature, top_k, frames, state):
+      calls.append(dict(conditioning=conditioning, cfg_scales=cfg_scales,
+                        temperature=temperature, top_k=top_k, frames=frames, state=state))
+      n = frames * SAMPLES_PER_FRAME
+      ramp = np.linspace(-32768, 32767, n * 2).round().reshape(n, 2) / 32768.0
+      return SimpleNamespace(samples=ramp.astype(np.float32)), {"step": (state or {}).get("step", 0) + 1}
+
+  eng = object.__new__(MRT2MlxEngine)
+  eng.config = ServerConfig(mock_mode=True)
+  eng._system = FakeSystem()  # pylint: disable=protected-access
+  eng._musiccoca_key = "musiccoca_tokens"  # pylint: disable=protected-access
+  eng._token_counts = {"musiccoca_tokens": 6, DRUM_TOKENS_KEY: 1}  # pylint: disable=protected-access
+  eng._worker = concurrent.futures.ThreadPoolExecutor(max_workers=1)  # pylint: disable=protected-access
+
+  pcm, state, metrics = eng.generate_chunk_pcm16(
+      None, {"active": True, "tokens": [1, 2, 3, 4]}, frames=2,
+      sampling={"temperature": 1.1, "top_k": 50, "cfg_musiccoca": 4.0, "drums": 0},
+  )
+  samples = np.frombuffer(pcm, dtype="<i2").reshape(-1, 2)
+  assert samples.shape == (2 * SAMPLES_PER_FRAME, 2)
+  assert samples.min() == -32768 and samples.max() == 32767  # Exact int16 round trip.
+  assert state == {"step": 1} and metrics.frames == 2
+  assert calls[-1]["conditioning"] == {"musiccoca_tokens": [1, 2, 3, 4, -1, -1], DRUM_TOKENS_KEY: [0]}
+  assert calls[-1]["cfg_scales"] == {"musiccoca": 4.0}
+  assert (calls[-1]["temperature"], calls[-1]["top_k"]) == (1.1, 50)
+
+  eng.generate_chunk_pcm16(state, {"active": True, "tokens": list(range(9))}, frames=1)
+  assert calls[-1]["conditioning"] == {"musiccoca_tokens": [0, 1, 2, 3, 4, 5]}
+  assert calls[-1]["cfg_scales"] is None and calls[-1]["temperature"] is None
+  silence, _, _ = eng.generate_chunk_pcm16(state, {"active": False}, frames=1)
+  assert not any(silence) and len(calls) == 2

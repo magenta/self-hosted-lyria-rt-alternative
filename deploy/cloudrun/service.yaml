@@ -28,12 +28,15 @@ spec:
       nodeSelector:
         run.googleapis.com/accelerator: nvidia-l4
       containers:
-        - image: us-central1-docker.pkg.dev/YOUR_PROJECT/prompt-dj/mrt2-prompt-dj:mrt2_small
+        - image: us-central1-docker.pkg.dev/YOUR_PROJECT/prompt-dj/mrt2-prompt-dj:mrt2_small-with-mrt2_base
           ports:
             - containerPort: 8080
           env:
             - name: MRT_MODEL_SIZE
               value: "mrt2_small"
+            # Models offered in the in-app picker (others load on first use).
+            - name: MRT_MODELS
+              value: "mrt2_small;mrt2_base"
             - name: MRT_CHUNK_FRAMES
               value: "5"
             - name: MRT_DTYPE

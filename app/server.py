@@ -8,36 +8,53 @@ import base64
 from collections import defaultdict
 from contextlib import asynccontextmanager
 import dataclasses
+import hashlib
 import hmac
 import json
 import logging
-import math
 from pathlib import Path
+import re
 import secrets
-import threading
 import time
-from typing import Any, AsyncIterator, Callable
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import HTTPConnection
 import uvicorn
 
 from app.config import ServerConfig, VALID_MODEL_SIZES
-from app.engine import (
-    FRAME_MS,
-    BaseStreamingEngine,
-    ChunkMetrics,
-    WeightedPrompt,
-    create_engine,
-    sanitize_prompts,
+from app.engine import FRAME_MS, BaseStreamingEngine, WeightedPrompt, sanitize_prompts
+from app.lyria_compat import (
+    BUSY_MESSAGE,
+    MODEL_COOKIE,
+    GenaiProxyProtocol,
+    LyriaContext,
+    MusicWsProtocol,
+    serve_lyria_session,
+)
+from app.streaming import (  # pylint: disable=unused-import
+    ModelRegistry,
+    StreamControl,
+    StreamHolder,
+    StreamSlots,
+    apply_buffer_report,
+    apply_prompt_update,
+    paced_audio_stream,
 )
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+APPS_DIR = STATIC_DIR / "apps"
 
 _ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "HEAD", "OPTIONS"})
+CLIENT_COOKIE = "mrt_cid"
+TOKEN_COOKIE = "mrt_access_token"
+_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{16,64}")
+_COOKIE_MAX_AGE = 365 * 24 * 3600
+PREEMPTED_MESSAGE = "Playback moved to another tab or app in this browser."
 
 
 class RateLimiter:
@@ -58,47 +75,6 @@ class RateLimiter:
     bucket.append(now)
     self._hits[key] = bucket
     return True
-
-
-@dataclasses.dataclass
-class StreamControl:
-  """Mutable playback controls shared by a client connection and its generator."""
-
-  playing: bool = False
-  reset_requested: bool = False
-  conditioning: Any = None
-  closed: bool = False
-  # Latest client-measured playback buffer (seconds) and a counter that bumps on
-  # every report. Audio-device clocks drift from the server clock, so pacing
-  # re-anchors to what the browser actually has buffered.
-  client_buffer_s: float | None = None
-  client_buffer_seq: int = 0
-  # When playback last stopped (connections start out paused). Used to drop
-  # paused/forgotten tabs so an idle GPU instance can scale to zero.
-  paused_since: float | None = dataclasses.field(default_factory=time.monotonic)
-
-  def set_playing(self, playing: bool) -> None:
-    if playing:
-      self.paused_since = None
-    elif self.playing or self.paused_since is None:
-      self.paused_since = time.monotonic()
-    self.playing = playing
-
-  def paused_for(self) -> float:
-    if self.playing or self.paused_since is None:
-      return 0.0
-    return time.monotonic() - self.paused_since
-
-
-def apply_buffer_report(ctl: StreamControl, raw_ms: Any) -> bool:
-  """Record a client buffer report (milliseconds). Returns False if invalid."""
-  if isinstance(raw_ms, bool) or not isinstance(raw_ms, (int, float)):
-    return False
-  if not math.isfinite(raw_ms):
-    return False
-  ctl.client_buffer_s = max(0.0, min(float(raw_ms), 10_000.0)) / 1000.0
-  ctl.client_buffer_seq += 1
-  return True
 
 
 @dataclasses.dataclass
@@ -125,74 +101,15 @@ def _tokens_match(expected: str, provided: str | None) -> bool:
   return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
 
 
-def apply_prompt_update(ctl: StreamControl, encoded: Any) -> None:
-  """Apply newly encoded prompts to a stream.
-
-  An empty prompt mix keeps the previous (active) style so playback never
-  stalls mid-stream; the UI pauses explicitly when every knob is at zero.
-  """
-  if encoded and encoded.get("active"):
-    ctl.conditioning = encoded
-  elif not (ctl.conditioning and ctl.conditioning.get("active")):
-    ctl.conditioning = encoded
-
-
-async def paced_audio_stream(
-    eng: BaseStreamingEngine,
-    cfg: ServerConfig,
-    ctl: StreamControl,
-    should_stop: Callable[[], bool],
-) -> AsyncIterator[tuple[bytes, ChunkMetrics]]:
-  """Yield PCM16 chunks, staying at most `stream_lead_ms` ahead of real time.
-
-  Generating slightly ahead of playback builds a client-side jitter buffer
-  (robust to network hiccups) while keeping prompt changes audible quickly.
-  """
-  loop = asyncio.get_running_loop()
-  chunk_s = cfg.chunk_frames * FRAME_MS / 1000.0
-  lead_s = cfg.stream_lead_ms / 1000.0
-  model_state = None
-  clock_start: float | None = None
-  sent_s = 0.0
-  applied_report = 0
-
-  while not should_stop() and not ctl.closed:
-    if ctl.reset_requested:
-      ctl.reset_requested = False
-      model_state = await loop.run_in_executor(None, eng.init_state)
-
-    cond = ctl.conditioning
-    if not ctl.playing or not cond or not cond.get("active", False):
-      clock_start = None  # Re-anchor the real-time clock when playback resumes.
-      await asyncio.sleep(0.03)
-      continue
-
-    now = loop.time()
-    if clock_start is None:
-      clock_start, sent_s = now, 0.0
-      applied_report = ctl.client_buffer_seq  # Ignore reports from before (re)start.
-    elif ctl.client_buffer_seq != applied_report and ctl.client_buffer_s is not None:
-      applied_report = ctl.client_buffer_seq
-      clock_start = now - sent_s + ctl.client_buffer_s  # => ahead_s == client buffer
-    ahead_s = sent_s - (now - clock_start)
-    if ahead_s < 0.0:
-      # Generation or network fell behind real time: re-anchor, don't burst.
-      clock_start = now - sent_s
-    elif ahead_s > lead_s:
-      await asyncio.sleep(min(ahead_s - lead_s, 0.25))
-      continue  # Re-check controls (pause / reset / new prompts) after waiting.
-
-    pcm_bytes, model_state, metrics = await loop.run_in_executor(
-        None,
-        eng.generate_chunk_pcm16,
-        model_state,
-        ctl.conditioning,
-        cfg.chunk_frames,
-    )
-    if should_stop() or ctl.closed:
-      break
-    sent_s += chunk_s
-    yield pcm_bytes, metrics
+def client_identity(conn: HTTPConnection) -> str:
+  """Stable per-browser key (cookie, else IP + user agent) for stream handover."""
+  cid = conn.cookies.get(CLIENT_COOKIE, "")
+  if _CLIENT_ID_RE.fullmatch(cid):
+    return f"c:{cid}"
+  forwarded = conn.headers.get("x-forwarded-for", "").split(",")[0].strip()
+  host = forwarded or (conn.client.host if conn.client else "unknown")
+  agent = hashlib.sha256(conn.headers.get("user-agent", "").encode()).hexdigest()[:12]
+  return f"ip:{host}|{agent}"
 
 
 def create_app(
@@ -206,7 +123,9 @@ def create_app(
   ws_connect_limiter = RateLimiter(max_requests=120, window_seconds=60.0)
   ws_message_limiter = RateLimiter(max_requests=1800, window_seconds=60.0)
   http_sessions: dict[str, HttpStreamSession] = {}
-  stream_semaphore = asyncio.Semaphore(cfg.max_concurrent_streams)
+  http_holders: dict[str, StreamHolder] = {}
+  # A slot = a listener actively generating (GPU time is the bottleneck).
+  slots = StreamSlots(cfg.max_concurrent_streams)
 
   # TODO(security): When APP_ACCESS_TOKEN is unset, endpoints run in open
   # single-user sandbox mode (intended for personal Cloud Run prototypes). For
@@ -214,45 +133,18 @@ def create_app(
   # via Secret Manager or enable Cloud Run IAM / Identity-Aware Proxy
   # (ACCESS_MODE=iap in deploy/cloudrun/deploy.sh).
 
-  state_holder: dict[str, BaseStreamingEngine | None] = {"engine": engine}
-  load_state: dict[str, Any] = {
-      "stage": "ready" if engine is not None else "starting",
-      "error": None,
-      "started_at": time.monotonic(),
-      "ready_at": time.monotonic() if engine is not None else None,
-  }
+  registry = ModelRegistry(cfg, preloaded=engine)
+
   def _idle_expired(ctl: StreamControl) -> bool:
     """Paused this long? Then hang up so an idle GPU instance can scale to zero."""
     return cfg.idle_disconnect_s > 0 and ctl.paused_for() >= cfg.idle_disconnect_s
-
-  def _set_stage(stage: str) -> None:
-    load_state["stage"] = stage
-
-  def _load_engine_blocking() -> None:
-    try:
-      eng = create_engine(cfg, status_callback=_set_stage)
-      state_holder["engine"] = eng
-      load_state["stage"] = "ready"
-      load_state["ready_at"] = time.monotonic()
-      logger.info(
-          "MRT2 engine ready after %.1fs",
-          load_state["ready_at"] - load_state["started_at"],
-      )
-    except BaseException as exc:  # pylint: disable=broad-exception-caught
-      logger.exception("Failed to load the MRT2 engine")
-      load_state["error"] = f"{type(exc).__name__}: {exc}"
-      load_state["stage"] = "failed"
 
   @asynccontextmanager
   async def lifespan(_app: FastAPI):
     # Load the model in the background so the HTTP port binds immediately:
     # Cloud Run's startup probe passes right away and the UI can show warm-up
     # progress during a scale-from-zero cold start instead of timing out.
-    if state_holder["engine"] is None:
-      load_state["started_at"] = time.monotonic()
-      threading.Thread(
-          target=_load_engine_blocking, name="mrt2-engine-loader", daemon=True
-      ).start()
+    registry.ensure_loading(registry.default_model)
     yield
     for sess in http_sessions.values():
       sess.closed = True
@@ -265,6 +157,8 @@ def create_app(
       openapi_url=None,
       lifespan=lifespan,
   )
+  app.state.registry = registry  # For introspection (tests, debugging).
+  app.state.slots = slots
 
   if cfg.allowed_origins:
     app.add_middleware(
@@ -276,7 +170,7 @@ def create_app(
     )
 
   def _get_engine() -> BaseStreamingEngine:
-    eng = state_holder["engine"]
+    eng = registry.default_engine
     if eng is None:
       raise HTTPException(status_code=503, detail="Model engine is still loading")
     return eng
@@ -292,17 +186,11 @@ def create_app(
       raise HTTPException(status_code=401, detail="Unauthorized")
 
   def _active_streams() -> int:
-    return cfg.max_concurrent_streams - stream_semaphore._value  # noqa: SLF001
+    return slots.active
 
   def _load_info() -> dict[str, Any]:
-    now = time.monotonic()
-    ready_at = load_state["ready_at"]
-    return {
-        "ready": state_holder["engine"] is not None,
-        "stage": load_state["stage"],
-        "error": load_state["error"],
-        "loading_seconds": round((ready_at or now) - load_state["started_at"], 1),
-    }
+    """Loading state of the default model (drives cold-start UX and /health)."""
+    return registry.info(registry.default_model)
 
   @app.middleware("http")
   async def security_headers_middleware(request: Request, call_next):
@@ -317,10 +205,18 @@ def create_app(
     response: Response = await call_next(request)
 
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    if path.startswith("/apps/"):
+      # The bundled AI Studio apps use inline styles (Lit templates) and Google
+      # Fonts; scripts stay same-origin only.
+      style_src = "'self' 'unsafe-inline' https://fonts.googleapis.com"
+      font_src = "'self' https://fonts.gstatic.com"
+    else:
+      style_src, font_src = "'self'", "'self'"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "script-src 'self'; "
-        "style-src 'self'; "
+        f"style-src {style_src}; "
+        f"font-src {font_src}; "
         "connect-src 'self' ws: wss:; "
         "img-src 'self' data:; "
         "object-src 'none'; "
@@ -334,12 +230,25 @@ def create_app(
     )
     if path.startswith("/api/") or path.startswith("/health"):
       response.headers["Cache-Control"] = "no-store"
-    elif path == "/" or path.startswith("/static/"):
+    elif path == "/" or path.startswith(("/static/", "/apps/")):
       # Always revalidate (ETag) so redeploys never serve a stale UI.
       response.headers["Cache-Control"] = "no-cache"
+    if (
+        response.headers.get("content-type", "").startswith("text/html")
+        and not _CLIENT_ID_RE.fullmatch(request.cookies.get(CLIENT_COOKIE, ""))
+    ):
+      # Identifies this browser so its tabs and apps hand one stream between
+      # them instead of being refused as busy (see StreamSlots).
+      response.set_cookie(
+          CLIENT_COOKIE, secrets.token_urlsafe(18), max_age=_COOKIE_MAX_AGE,
+          path="/", httponly=True, samesite="lax",
+      )
     return response
 
   app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+  if APPS_DIR.is_dir():
+    # Lyria RealTime demo apps (frontends/), built to talk to /api/live-ws.
+    app.mount("/apps", StaticFiles(directory=str(APPS_DIR), html=True), name="apps")
 
   @app.get("/")
   async def index():
@@ -356,19 +265,19 @@ def create_app(
 
   @app.get("/health")
   async def health():
-    """Readiness: 200 only once the model is loaded and warmed up."""
-    eng = state_holder["engine"]
+    """Readiness: 200 only once the default model is loaded and warmed up."""
+    eng = registry.default_engine
     if eng is not None:
       return {"status": "ok", "model_size": eng.model_size}
     info = _load_info()
-    if load_state["error"]:
+    if info["error"]:
       return JSONResponse(status_code=500, content={"status": "failed", **info})
     return JSONResponse(status_code=503, content={"status": "loading", **info})
 
   @app.get("/api/status")
   async def api_status(request: Request):
     _require_auth_http(request)
-    eng = state_holder["engine"]
+    eng = registry.default_engine
     info: dict[str, Any] = {
         "model_size": cfg.model_size,
         "mock_mode": cfg.mock_mode,
@@ -379,10 +288,78 @@ def create_app(
     if eng is not None:
       info.update(eng.status_dict())
     info.update(_load_info())
+    info["default_model"] = registry.default_model
+    info["models"] = registry.all_info()
     info["auth_required"] = cfg.access_token is not None
     info["active_streams"] = _active_streams()
     info["max_concurrent_streams"] = cfg.max_concurrent_streams
     return info
+
+  @app.post("/api/model")
+  async def choose_model(request: Request):
+    """Pick the MRT2 model for this browser's Lyria-compatible app sessions.
+
+    Used by the app switcher. Live sessions switch at the next chunk once the
+    model is loaded; the cookie applies it to sessions opened later.
+    """
+    _require_auth_http(request)
+    try:
+      body = await request.json()
+    except Exception as exc:
+      raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    name = body.get("model") if isinstance(body, dict) else None
+    if not isinstance(name, str) or not registry.ensure_loading(name):
+      raise HTTPException(status_code=400, detail=f"Model {name!r} is not available")
+    for holder in slots.sessions(client_identity(request), kind="lyria"):
+      holder.ctl.model = name
+    response = JSONResponse({"requested": name, "models": registry.all_info()})
+    response.set_cookie(
+        MODEL_COOKIE, name, max_age=_COOKIE_MAX_AGE, path="/", samesite="lax"
+    )
+    return response
+
+  # ---------------------------------------------------------------------------
+  # Lyria RealTime-compatible endpoints (apps written for the Lyria RT API)
+  # ---------------------------------------------------------------------------
+
+  async def _admit_ws(websocket: WebSocket) -> bool:
+    if cfg.allowed_origins:
+      origin = websocket.headers.get("origin")
+      if origin and origin not in cfg.allowed_origins:
+        await websocket.close(code=1008, reason="Origin not allowed")
+        return False
+    client_host = websocket.client.host if websocket.client else "unknown"
+    if not ws_connect_limiter.allow(f"ws:{client_host}"):
+      await websocket.close(code=1008, reason="Rate limit exceeded")
+      return False
+    return True
+
+  def _ws_authorized(websocket: WebSocket) -> bool:
+    if cfg.access_token is None:
+      return True
+    token = _extract_bearer(websocket.headers.get("authorization"))
+    token = token or websocket.cookies.get(TOKEN_COOKIE)
+    return _tokens_match(cfg.access_token, token)
+
+  lyria_ctx = LyriaContext(
+      cfg=cfg,
+      registry=registry,
+      slots=slots,
+      admit=_admit_ws,
+      authorized=_ws_authorized,
+      message_allowed=lambda client: ws_message_limiter.allow(f"wsmsg:{client}"),
+      client_of=client_identity,
+  )
+
+  @app.websocket("/api/live-ws")
+  async def lyria_genai_proxy(websocket: WebSocket):
+    """AI Studio genaiProxy protocol (PromptDJ, PromptDJ MIDI, Kaoss, ...)."""
+    await serve_lyria_session(websocket, GenaiProxyProtocol(), lyria_ctx)
+
+  @app.websocket("/ws/music")
+  async def lyria_music_ws(websocket: WebSocket):
+    """Lyria Snake demo protocol."""
+    await serve_lyria_session(websocket, MusicWsProtocol(), lyria_ctx)
 
   # ---------------------------------------------------------------------------
   # WebSocket Real-Time Audio Streaming (/ws)
@@ -390,17 +367,9 @@ def create_app(
 
   @app.websocket("/ws")
   async def ws_stream(websocket: WebSocket):
-    # Enforce Origin allow-list when configured.
-    if cfg.allowed_origins:
-      origin = websocket.headers.get("origin")
-      if origin and origin not in cfg.allowed_origins:
-        await websocket.close(code=1008, reason="Origin not allowed")
-        return
-
-    client_host = websocket.client.host if websocket.client else "unknown"
-    if not ws_connect_limiter.allow(f"ws:{client_host}"):
-      await websocket.close(code=1008, reason="Rate limit exceeded")
+    if not await _admit_ws(websocket):
       return
+    client_host = websocket.client.host if websocket.client else "unknown"
 
     await websocket.accept()
 
@@ -426,7 +395,7 @@ def create_app(
         await websocket.close(code=1008, reason="Unauthorized")
         return
 
-    eng = state_holder["engine"]
+    eng = registry.default_engine
     if eng is None:
       await websocket.send_json({
           "type": "error",
@@ -436,32 +405,34 @@ def create_app(
       await websocket.close(code=1013, reason="Model loading")
       return
 
-    # Acquire a GPU stream slot without blocking indefinitely.
-    try:
-      await asyncio.wait_for(stream_semaphore.acquire(), timeout=1.0)
-    except asyncio.TimeoutError:
-      await websocket.send_json({
-          "type": "error",
-          "message": (
-              "This GPU is already streaming to another tab or listener. Close "
-              "the other session (or raise MAX_CONCURRENT_STREAMS) and retry."
-          ),
-      })
-      await websocket.close(code=1013, reason="Stream slot busy")
-      return
-
     loop = asyncio.get_running_loop()
-    ctl = StreamControl()
+    ctl = StreamControl(model=registry.default_model)
     stop_event = asyncio.Event()
+
+    def _on_preempt() -> None:
+      # Another tab/app of this browser pressed play and took over the stream.
+      async def _notify() -> None:
+        try:
+          await websocket.send_json({"type": "preempted", "message": PREEMPTED_MESSAGE})
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass  # Already disconnected.
+
+      asyncio.ensure_future(_notify())
+
+    holder = StreamHolder(
+        client=client_identity(websocket), kind="ui", ctl=ctl, on_preempt=_on_preempt
+    )
+    slots.register(holder)
 
     async def generator_loop():
       try:
-        async for pcm_bytes, metrics in paced_audio_stream(
-            eng, cfg, ctl, lambda: stop_event.is_set() or _idle_expired(ctl)
+        async for pcm_bytes, metrics, model in paced_audio_stream(
+            registry, cfg, ctl, lambda: stop_event.is_set() or _idle_expired(ctl)
         ):
           await websocket.send_bytes(pcm_bytes)
           await websocket.send_json({
               "type": "telemetry",
+              "model": model,
               "rtf": round(metrics.rtf, 3),
               "ms_per_frame": round(metrics.ms_per_frame, 2),
               "gen_ms": round(metrics.gen_ms, 1),
@@ -494,7 +465,12 @@ def create_app(
     gen_task = asyncio.create_task(generator_loop())
 
     try:
-      await websocket.send_json({"type": "ready", **eng.status_dict()})
+      await websocket.send_json({
+          "type": "ready",
+          **eng.status_dict(),
+          "default_model": registry.default_model,
+          "models": registry.all_info(),
+      })
       while True:
         raw = await websocket.receive_text()
         if len(raw) > 16384:
@@ -534,10 +510,14 @@ def create_app(
               "active_count": len(cleaned),
           })
         elif msg_type == "play":
+          if not slots.acquire(holder):
+            await websocket.send_json({"type": "busy", "message": BUSY_MESSAGE})
+            continue
           ctl.set_playing(True)
           await websocket.send_json({"type": "state", "playing": True})
         elif msg_type == "pause":
           ctl.set_playing(False)
+          slots.release(holder)
           await websocket.send_json({"type": "state", "playing": False})
         elif msg_type == "reset":
           ctl.reset_requested = True
@@ -546,6 +526,21 @@ def create_app(
           await websocket.send_json({"type": "pong"})
         elif msg_type == "buffer":
           apply_buffer_report(ctl, msg.get("ms"))  # No ack: sent ~2x per second.
+        elif msg_type == "model":
+          name = msg.get("model")
+          if not isinstance(name, str) or not registry.ensure_loading(name):
+            await websocket.send_json({
+                "type": "error",
+                "message": f"Model {name!r} is not available on this server.",
+            })
+            continue
+          ctl.model = name  # Generator switches once the model is resident.
+          await websocket.send_json({
+              "type": "model",
+              "requested": name,
+              "active": ctl.active_model,
+              "models": registry.all_info(),
+          })
         elif msg_type == "auth":
           continue  # Already authenticated (or auth disabled); ignore.
         else:
@@ -566,18 +561,25 @@ def create_app(
         await gen_task
       except asyncio.CancelledError:
         pass
-      stream_semaphore.release()
+      slots.unregister(holder)
 
   # ---------------------------------------------------------------------------
   # HTTP Streaming Fallback (for proxies that strip WebSocket upgrades)
   # ---------------------------------------------------------------------------
 
+  def _close_http_session(session_id: str) -> None:
+    sess = http_sessions.pop(session_id, None)
+    if sess is not None:
+      sess.closed = True
+    holder = http_holders.pop(session_id, None)
+    if holder is not None:
+      slots.unregister(holder)
+
   def _prune_stale_sessions() -> None:
     cutoff = time.monotonic() - 1800.0
     stale = [sid for sid, s in http_sessions.items() if s.last_active < cutoff]
     for sid in stale:
-      http_sessions[sid].closed = True
-      del http_sessions[sid]
+      _close_http_session(sid)
 
   @app.post("/api/session")
   async def create_http_session(request: Request):
@@ -586,7 +588,10 @@ def create_app(
     if len(http_sessions) >= 16:
       raise HTTPException(status_code=429, detail="Too many active HTTP sessions")
     sid = secrets.token_urlsafe(24)
-    http_sessions[sid] = HttpStreamSession(session_id=sid)
+    sess = HttpStreamSession(session_id=sid, model=registry.default_model)
+    http_sessions[sid] = sess
+    http_holders[sid] = StreamHolder(client=client_identity(request), kind="ui", ctl=sess)
+    slots.register(http_holders[sid])
     return {"session_id": sid}
 
   @app.post("/api/session/{session_id}/control")
@@ -617,21 +622,34 @@ def create_app(
       apply_prompt_update(sess, encoded)
       return {"ok": True, "active_count": len(cleaned)}
     if action == "play":
+      if not slots.acquire(http_holders[session_id]):
+        raise HTTPException(status_code=503, detail=BUSY_MESSAGE)
       sess.set_playing(True)
       return {"ok": True, "playing": True}
     if action == "pause":
       sess.set_playing(False)
+      slots.release(http_holders[session_id])
       return {"ok": True, "playing": False}
     if action == "reset":
       sess.reset_requested = True
       return {"ok": True, "reset": True}
+    if action == "model":
+      name = body.get("model")
+      if not isinstance(name, str) or not registry.ensure_loading(name):
+        raise HTTPException(status_code=400, detail=f"Model {name!r} is not available")
+      sess.model = name
+      return {
+          "ok": True,
+          "requested": name,
+          "active": sess.active_model,
+          "models": registry.all_info(),
+      }
     if action == "buffer":
       if not apply_buffer_report(sess, body.get("ms")):
         raise HTTPException(status_code=400, detail="Invalid buffer report")
       return {"ok": True}
     if action == "close":
-      sess.closed = True
-      http_sessions.pop(session_id, None)
+      _close_http_session(session_id)
       return {"ok": True, "closed": True}
     raise HTTPException(status_code=400, detail="Unknown control action")
 
@@ -641,12 +659,7 @@ def create_app(
     sess = http_sessions.get(session_id)
     if sess is None or sess.closed:
       raise HTTPException(status_code=404, detail="Session not found")
-    eng = _get_engine()
-
-    try:
-      await asyncio.wait_for(stream_semaphore.acquire(), timeout=1.0)
-    except asyncio.TimeoutError as exc:
-      raise HTTPException(status_code=503, detail="GPU stream slot busy") from exc
+    _get_engine()
 
     disconnected = {"value": False}
 
@@ -660,12 +673,13 @@ def create_app(
     async def ndjson_generator():
       watcher = asyncio.create_task(watch_disconnect())
       try:
-        async for pcm_bytes, metrics in paced_audio_stream(
-            eng, cfg, sess, lambda: disconnected["value"] or _idle_expired(sess)
+        async for pcm_bytes, metrics, model in paced_audio_stream(
+            registry, cfg, sess, lambda: disconnected["value"] or _idle_expired(sess)
         ):
           sess.last_active = time.monotonic()
           line = json.dumps({
               "pcm_b64": base64.b64encode(pcm_bytes).decode("ascii"),
+              "model": model,
               "rtf": round(metrics.rtf, 3),
               "ms_per_frame": round(metrics.ms_per_frame, 2),
               "gen_ms": round(metrics.gen_ms, 1),
@@ -681,9 +695,7 @@ def create_app(
           yield (idle_line + "\n").encode("utf-8")
       finally:
         watcher.cancel()
-        sess.closed = True
-        http_sessions.pop(session_id, None)
-        stream_semaphore.release()
+        _close_http_session(session_id)
 
     return StreamingResponse(
         ndjson_generator(),

@@ -8,6 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/app.js" defer></script>
+  <script src="/static/switcher.js" defer></script>
 </head>
 <body>
   <!-- Shared gradients/filters referenced by every knob and the play button. -->
@@ -121,6 +122,7 @@
     <div id="background"></div>
 
     <div id="buttons">
+      <select id="model-select" class="hidden" aria-label="Model" title="Magenta RealTime 2 model"></select>
       <button id="midi-btn" type="button" title="Show MIDI CC mappings">MIDI</button>
       <select id="midi-select" class="invisible" aria-label="MIDI input device">
         <option value="">No devices found</option>

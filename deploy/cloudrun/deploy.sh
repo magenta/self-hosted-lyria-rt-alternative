@@ -14,7 +14,10 @@
 #   GCP_PROJECT       Project ID (default: `gcloud config get-value project`)
 #   GCP_REGION        Region with Cloud Run L4 GPUs (default: us-central1)
 #   CLOUDRUN_SERVICE  Service name (default: mrt2-prompt-dj)
-#   MRT_MODEL_SIZE    mrt2_small (default, 230M) | mrt2_base (2.4B)
+#   MRT_MODEL_SIZE    mrt2_small (default, 230M) | mrt2_base (2.4B): loads at startup
+#   MRT_MODELS        Models listeners can pick in the app (default:
+#                     "mrt2_small,mrt2_base"; others load on first use, ~1-2 min).
+#                     Set to just your MRT_MODEL_SIZE for a ~10 GB smaller image.
 #   ACCESS_MODE       public (default) | iap | private
 #   IAP_MEMBERS       Comma-separated IAM members allowed through IAP
 #                     (default: the active gcloud account), e.g. "domain:example.com"
@@ -38,6 +41,7 @@ PROJECT="${GCP_PROJECT:-${GOOGLE_CLOUD_PROJECT:-$(gcloud config get-value projec
 REGION="${GCP_REGION:-us-central1}"
 SERVICE="${CLOUDRUN_SERVICE:-mrt2-prompt-dj}"
 MODEL_SIZE="${MRT_MODEL_SIZE:-mrt2_small}"
+MODELS="${MRT_MODELS:-mrt2_small,mrt2_base}"
 ACCESS_MODE="${ACCESS_MODE:-public}"
 ACCESS_TOKEN="${APP_ACCESS_TOKEN:-}"
 PREFETCH_WEIGHTS="${PREFETCH_WEIGHTS:-1}"
@@ -60,6 +64,19 @@ case "${MODEL_SIZE}" in
   mrt2_small|mrt2_base) ;;
   *) die "MRT_MODEL_SIZE must be 'mrt2_small' or 'mrt2_base' (got '${MODEL_SIZE}')." ;;
 esac
+# Selectable models: the startup model first, then the others (deduplicated).
+EXTRA_MODELS=()
+for m in $(echo "${MODELS}" | tr ',;+' '   '); do
+  case "${m}" in
+    mrt2_small|mrt2_base) ;;
+    *) die "MRT_MODELS entries must be 'mrt2_small' or 'mrt2_base' (got '${m}')." ;;
+  esac
+  [[ "${m}" == "${MODEL_SIZE}" ]] && continue
+  [[ " ${EXTRA_MODELS[*]-} " == *" ${m} "* ]] && continue
+  EXTRA_MODELS+=("${m}")
+done
+MODEL_LIST="${MODEL_SIZE}"
+for m in ${EXTRA_MODELS[@]+"${EXTRA_MODELS[@]}"}; do MODEL_LIST="${MODEL_LIST};${m}"; done
 case "${ACCESS_MODE}" in
   public|iap|private) ;;
   *) die "ACCESS_MODE must be 'public', 'iap', or 'private' (got '${ACCESS_MODE}')." ;;
@@ -77,13 +94,18 @@ else
 fi
 
 IMAGE_REPO="prompt-dj"
-IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT}/${IMAGE_REPO}/${SERVICE}:${MODEL_SIZE}"
+IMAGE_BASE="${REGION}-docker.pkg.dev/${PROJECT}/${IMAGE_REPO}/${SERVICE}"
+IMAGE_TAG="${MODEL_SIZE}"
+for m in ${EXTRA_MODELS[@]+"${EXTRA_MODELS[@]}"}; do IMAGE_TAG="${IMAGE_TAG}-with-${m}"; done
+IMAGE_URI="${IMAGE_BASE}:${IMAGE_TAG}"
+# Reuse the CUDA/JAX layers of the single-model image when adding models.
+CACHE_IMAGE="${IMAGE_BASE}:${MODEL_SIZE}"
 
 echo "=== Prompt DJ (Magenta RealTime 2) -> Cloud Run with NVIDIA L4 ==="
 echo "  Project:    ${PROJECT}"
 echo "  Region:     ${REGION}"
 echo "  Service:    ${SERVICE}"
-echo "  Model:      ${MODEL_SIZE}"
+echo "  Model:      ${MODEL_SIZE} (selectable in the app: ${MODEL_LIST//;/, })"
 echo "  Resources:  1x NVIDIA L4, ${CPU} vCPU, ${MEMORY} RAM, instances ${MIN_INSTANCES}-${MAX_INSTANCES}"
 echo "  Access:     ${ACCESS_MODE}"
 if [[ "${MIN_INSTANCES}" == "0" ]]; then
@@ -120,11 +142,11 @@ else
     --project="${PROJECT}" \
     --region="${REGION}" \
     --config="${REPO_ROOT}/deploy/cloudrun/cloudbuild.yaml" \
-    --substitutions="_IMAGE=${IMAGE_URI},_MODEL_SIZE=${MODEL_SIZE},_PREFETCH_WEIGHTS=${PREFETCH_WEIGHTS},_SMOKE_TEST=${SMOKE_TEST}" \
+    --substitutions="_IMAGE=${IMAGE_URI},_CACHE_IMAGE=${CACHE_IMAGE},_MODEL_SIZE=${MODEL_SIZE},_MODELS=${MODEL_LIST},_PREFETCH_WEIGHTS=${PREFETCH_WEIGHTS},_SMOKE_TEST=${SMOKE_TEST}" \
     --quiet
 fi
 
-ENV_VARS="MRT_MODEL_SIZE=${MODEL_SIZE},MRT_CHUNK_FRAMES=5,MRT_DTYPE=auto,MRT_CAST_PARAMS=1,MAX_CONCURRENT_STREAMS=${MAX_CONCURRENT_STREAMS}"
+ENV_VARS="MRT_MODEL_SIZE=${MODEL_SIZE},MRT_MODELS=${MODEL_LIST},MRT_CHUNK_FRAMES=5,MRT_DTYPE=auto,MRT_CAST_PARAMS=1,MAX_CONCURRENT_STREAMS=${MAX_CONCURRENT_STREAMS}"
 ENV_VARS="${ENV_VARS},MRT_IDLE_DISCONNECT_MIN=${IDLE_DISCONNECT_MIN}"
 if [[ -n "${ACCESS_TOKEN}" ]]; then
   ENV_VARS="${ENV_VARS},APP_ACCESS_TOKEN=${ACCESS_TOKEN}"

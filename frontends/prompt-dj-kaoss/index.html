@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Prompt DJ Kaoss</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎧</text></svg>">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <link rel="stylesheet" href="index.css" />
+    <style>
+      body, html {
+        height: 100%;
+        margin: 0;
+        font-family: 'Inter', 'Google Sans', sans-serif;
+        background-color: #111; /* Base background for the page */
+        color: #fff;
+        overflow: hidden; /* Prevent scrollbars from main page */
+        display: flex; /* Ensure prompt-dj-kaoss can fill the body */
+        flex-direction: column;
+        -webkit-tap-highlight-color: transparent; /* Disable tap highlight on mobile */
+
+      }
+      body > prompt-dj-kaoss {
+        flex-grow: 1; /* Allow the main app component to fill available space */
+        display: flex; /* Ensure its content is also flex-based if needed */
+        flex-direction: column;
+      }
+      /* Improve global dragging style */
+      body.dragging {
+        cursor: grabbing !important;
+      }
+      body.dragging * { /* Apply to all children while dragging */
+        cursor: grabbing !important;
+      }
+    </style>
+</head>
+  <body>
+    <!-- The main app component will be appended here by index.tsx -->
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>

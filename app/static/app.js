@@ -86,6 +86,26 @@
   let showMidi = false;
   let learnPromptId = null;
 
+  // Model picker (when the server offers more than one MRT2 model)
+  const MODEL_LABELS = {
+    mrt2_small: 'MRT2 Small (fast)',
+    mrt2_base: 'MRT2 Base (hi-fi)',
+  };
+  const MODEL_COOKIE = 'mrt_model'; // Shared with the other apps (see switcher.js).
+  let desiredModel = readCookie(MODEL_COOKIE); // What the listener picked.
+  let activeModel = null; // What the server is generating with.
+  let modelPollTimer = null;
+
+  function readCookie(name) {
+    const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
+    return match ? decodeURIComponent(match[1]) : null;
+  }
+
+  function writeCookie(name, value, maxAgeSeconds) {
+    const age = maxAgeSeconds ? `; max-age=${maxAgeSeconds}` : '';
+    document.cookie = `${name}=${encodeURIComponent(value)}; path=/; samesite=lax${age}`;
+  }
+
   // DOM
   const $ = (id) => document.getElementById(id);
   const appEl = $('app');
@@ -104,6 +124,7 @@
   const statusEl = $('status');
   const midiBtn = $('midi-btn');
   const midiSelect = $('midi-select');
+  const modelSelect = $('model-select');
   const authModal = $('auth-modal');
   const authForm = $('auth-form');
   const authInput = $('auth-input');
@@ -154,7 +175,8 @@
 
   function modelLabel(info) {
     if (!info) return 'MRT2';
-    const size = info.model_size === 'mrt2_base' ? 'MRT2 Base' : 'MRT2 Small';
+    const name = activeModel || info.model_size;
+    const size = name === 'mrt2_base' ? 'MRT2 Base' : 'MRT2 Small';
     return info.mock_mode ? `${size} (mock)` : size;
   }
 
@@ -557,7 +579,7 @@
     if (e.code !== 'Space' || e.repeat) return;
     const target = e.target;
     // Let focused buttons/inputs handle Space natively (avoids a double toggle).
-    if (target && (target.isContentEditable || ['INPUT', 'SELECT', 'BUTTON', 'TEXTAREA'].includes(target.tagName))) return;
+    if (target && (target.isContentEditable || ['INPUT', 'SELECT', 'BUTTON', 'TEXTAREA', 'MRT2-SWITCHER'].includes(target.tagName))) return;
     e.preventDefault();
     playPause();
   });
@@ -582,8 +604,23 @@
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify(msg),
+      }).then(async (resp) => {
+        if (msg.type === 'play' && resp.status === 503) {
+          const data = await resp.json().catch(() => ({}));
+          stopLocally(data.detail || 'The server is busy streaming to another listener.');
+        }
       }).catch(() => {});
     }
+  }
+
+  /** The server declined (or handed off) our stream: show it as paused. */
+  function stopLocally(message) {
+    if (playbackState === 'playing' || playbackState === 'loading') {
+      setPlaybackState('paused');
+      bufferReportsEnabled = false;
+      if (workletNode) workletNode.port.postMessage({ type: 'pause' });
+    }
+    if (message) showToast(message);
   }
 
   function sendPromptsNow() {
@@ -613,6 +650,10 @@
   function onConnected() {
     renderStatus();
     sendPromptsNow();
+    const offered = serverInfo && serverInfo.models;
+    if (desiredModel && offered && offered[desiredModel] && desiredModel !== serverInfo.default_model) {
+      sendControl({ type: 'model', model: desiredModel });
+    }
     if (playbackState === 'playing' || playbackState === 'loading') {
       sendControl({ type: 'play' });
     }
@@ -685,11 +726,19 @@
       }
       if (msg.type === 'ready') {
         serverInfo = { ...serverInfo, ...msg };
+        renderModelSelect();
         renderStatus();
       } else if (msg.type === 'telemetry') {
         lastRtf = msg.rtf;
+        if (msg.model) setActiveModel(msg.model);
+      } else if (msg.type === 'model') {
+        if (msg.models && serverInfo) serverInfo.models = msg.models;
       } else if (msg.type === 'idle') {
         idleMinutes = msg.idle_minutes;
+      } else if (msg.type === 'busy') {
+        stopLocally(msg.message);
+      } else if (msg.type === 'preempted') {
+        stopLocally(`${msg.message} Press play to bring it back here.`);
       } else if (msg.type === 'error') {
         if (msg.message === 'Unauthorized') {
           showAuthModal();
@@ -782,6 +831,7 @@
           const chunk = JSON.parse(line);
           if (chunk.pcm_b64) pushPcm(decodeBase64ToArrayBuffer(chunk.pcm_b64));
           if (typeof chunk.rtf === 'number') lastRtf = chunk.rtf;
+          if (chunk.model) setActiveModel(chunk.model);
           if (chunk.event === 'idle') idleEvent = chunk;
         }
       }
@@ -845,6 +895,7 @@
 
     serverInfo = info;
     serverReady = Boolean(info.ready);
+    renderModelSelect();
     renderStatus();
 
     if (info.ready) {
@@ -867,6 +918,95 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Model picker: switch between MRT2 Small and Base on the same GPU
+  // ---------------------------------------------------------------------------
+
+  function shortModelName(name) {
+    return name === 'mrt2_base' ? 'MRT2 Base' : 'MRT2 Small';
+  }
+
+  function renderModelSelect() {
+    const models = serverInfo && serverInfo.models ? Object.keys(serverInfo.models) : [];
+    if (desiredModel && models.length && !models.includes(desiredModel)) desiredModel = null;
+    if (models.length < 2) {
+      modelSelect.classList.add('hidden');
+      return;
+    }
+    if ([...modelSelect.options].map((o) => o.value).join() !== models.join()) {
+      modelSelect.replaceChildren();
+      for (const name of models) {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = MODEL_LABELS[name] || name;
+        modelSelect.appendChild(opt);
+      }
+    }
+    modelSelect.value = desiredModel || activeModel || serverInfo.default_model;
+    modelSelect.classList.remove('hidden');
+  }
+
+  function setActiveModel(name) {
+    if (name === activeModel) return;
+    activeModel = name;
+    renderModelSelect();
+    renderStatus();
+  }
+
+  async function pollModelStatus() {
+    clearTimeout(modelPollTimer);
+    modelPollTimer = null;
+    const wanted = desiredModel;
+    if (!wanted || sleeping) return;
+    try {
+      const resp = await fetch('/api/status', { headers: authHeaders(), cache: 'no-store' });
+      if (resp.ok) {
+        const info = await resp.json();
+        serverInfo = { ...serverInfo, ...info };
+        const status = info.models && info.models[wanted];
+        if (status && status.ready) {
+          if (wanted !== activeModel && !(playbackState === 'playing' || playbackState === 'loading')) {
+            setActiveModel(wanted); // Paused: the server switches without telemetry.
+          }
+          if (loadingToastActive) hideToast();
+          showToast(`${shortModelName(wanted)} is ready.`);
+          return;
+        }
+        if (status && status.error) {
+          showToast(`Could not load ${shortModelName(wanted)}: ${status.error}`);
+          desiredModel = activeModel;
+          renderModelSelect();
+          return;
+        }
+        if (status) {
+          const stage = status.stage && status.stage !== 'queued' ? status.stage : 'Starting';
+          showToast(
+            `Loading ${shortModelName(wanted)} on the GPU: ${stage}… ` +
+            `(${Math.round(status.loading_seconds || 0)}s, about a minute the first time). ` +
+            `Music keeps playing on ${shortModelName(activeModel || serverInfo.default_model)}.`,
+            { sticky: true },
+          );
+          loadingToastActive = true;
+        }
+      }
+    } catch (_e) {
+      // Retry below.
+    }
+    modelPollTimer = setTimeout(pollModelStatus, 2000);
+  }
+
+  modelSelect.addEventListener('change', () => {
+    desiredModel = modelSelect.value;
+    writeCookie(MODEL_COOKIE, desiredModel, 365 * 24 * 3600);
+    sendControl({ type: 'model', model: desiredModel });
+    const status = serverInfo && serverInfo.models && serverInfo.models[desiredModel];
+    if (status && status.ready) {
+      if (!(playbackState === 'playing' || playbackState === 'loading')) setActiveModel(desiredModel);
+      return;
+    }
+    pollModelStatus();
+  });
+
+  // ---------------------------------------------------------------------------
   // Access token (only when the server sets APP_ACCESS_TOKEN)
   // ---------------------------------------------------------------------------
 
@@ -878,6 +1018,9 @@
   authForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
     accessToken = authInput.value.trim();
+    // Session cookie (gone when the browser closes) so the bundled Lyria apps
+    // under /apps/ can authenticate their WebSockets too.
+    document.cookie = `mrt_access_token=${encodeURIComponent(accessToken)}; path=/; samesite=strict`;
     authInput.value = '';
     authModal.classList.add('modal-hidden');
     pollStatus();

@@ -1,0 +1,17 @@
+{
+  "name": "mrt2-lyria-frontends",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Lyria RealTime demo apps from AI Studio, built to run against the self-hosted Magenta RealTime 2 server.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "vite --config vite.config.mjs"
+  },
+  "dependencies": {
+    "lit": "^3.3.0"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}

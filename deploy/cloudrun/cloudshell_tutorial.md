@@ -22,7 +22,7 @@ gcloud config set project <walkthrough-project-id/>
 ```
 
 The script enables the needed APIs, builds the GPU image with Cloud Build
-(about 5-10 minutes the first time, cached afterwards), deploys it to Cloud Run
+(about 10-15 minutes the first time, cached afterwards), deploys it to Cloud Run
 with one L4 GPU, and waits until the model is warmed up.
 
 If your organization does not allow public (unauthenticated) services, use
@@ -32,15 +32,19 @@ Google sign-in through Identity-Aware Proxy instead:
 ACCESS_MODE=iap ./deploy/cloudrun/deploy.sh
 ```
 
-For the 2.4B-parameter model (higher quality, larger image):
+The app starts on `mrt2_small` and offers `mrt2_base` (2.4B parameters, higher
+fidelity) in its model picker. For a ~10 GB smaller image with only the small
+model:
 
 ```sh
-MRT_MODEL_SIZE=mrt2_base ./deploy/cloudrun/deploy.sh
+MRT_MODELS=mrt2_small ./deploy/cloudrun/deploy.sh
 ```
 
 ## Open Prompt DJ
 
-Open the URL printed at the end and press play. After a period of inactivity
+Open the URL printed at the end and press play. The switcher in the bottom-left
+corner opens the original Lyria RealTime apps (PromptDJ, PromptDJ MIDI, Prompt DJ
+Kaoss, Lyria Snake), now running on your server. After a period of inactivity
 the GPU scales to zero; the next visit cold-starts it (about 1-2 minutes, the
 page shows progress).
 

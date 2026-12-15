@@ -57,6 +57,19 @@ RUN mkdir -p /app/cache/jax_cache \
        fi \
     && find /app/cache -type d -exec chown appuser:appuser {} +
 
+# 2b) Extra models for the in-app model picker, e.g. MRT_MODELS="mrt2_small;mrt2_base"
+#     (comma/semicolon separated). They load on first use and share the GPU.
+#     Declared after the layers above so adding models keeps those cached.
+ARG MRT_MODELS=""
+RUN if [ "${PREFETCH_WEIGHTS}" = "1" ] && [ -n "${MRT_MODELS}" ]; then \
+      for m in $(echo "${MRT_MODELS}" | tr ',;+' '   '); do \
+        [ "$m" = "${MRT_MODEL_SIZE}" ] && continue; \
+        python3 -c "import logging; logging.basicConfig(level=logging.INFO); from pathlib import Path; from app.assets import ensure_mrt2_assets; ensure_mrt2_assets(Path('/app/cache/magenta-rt-v3'), '$m', 'gcs')" || exit 1; \
+      done; \
+    fi \
+    && find /app/cache -type d -exec chown appuser:appuser {} +
+ENV MRT_MODELS=${MRT_MODELS}
+
 # 3) Application code (small; changes most often).
 COPY app /app/app
 COPY scripts /app/scripts

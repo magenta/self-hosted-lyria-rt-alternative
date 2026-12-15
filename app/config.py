@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import os
 from pathlib import Path
+import re
 
 VALID_MODEL_SIZES = frozenset({"mrt2_small", "mrt2_base"})
 VALID_DTYPE_MODES = frozenset({"auto", "bfloat16", "float16", "float32"})
@@ -42,6 +43,9 @@ class ServerConfig:
   """Immutable server and model settings loaded from environment variables."""
 
   model_size: str = "mrt2_small"
+  # Models the UI may switch between (the default `model_size` loads at startup,
+  # others load on first use and stay resident on the same GPU).
+  models: tuple[str, ...] = ()
   chunk_frames: int = 5  # 5 frames * 40ms = 200ms audio chunks
   dtype_mode: str = "auto"  # auto -> float16 on T4, bfloat16 on L4/A100/H100
   cast_params: bool = True  # Cast large depthformer weights to compute_dtype
@@ -80,6 +84,14 @@ class ServerConfig:
           f"Expected one of {sorted(VALID_MODEL_SIZES)}."
       )
 
+    models = [m for m in re.split(r"[,;+\s]+", os.environ.get("MRT_MODELS", "")) if m]
+    for name in models:
+      if name not in VALID_MODEL_SIZES:
+        raise ValueError(
+            f"Invalid model {name!r} in MRT_MODELS. "
+            f"Expected any of {sorted(VALID_MODEL_SIZES)}."
+        )
+
     dtype_mode = os.environ.get("MRT_DTYPE", "auto").strip().lower()
     if dtype_mode not in VALID_DTYPE_MODES:
       raise ValueError(
@@ -113,6 +125,7 @@ class ServerConfig:
 
     return cls(
         model_size=model_size,
+        models=tuple(dict.fromkeys(models)),
         chunk_frames=_parse_int(os.environ.get("MRT_CHUNK_FRAMES"), 5, 1, 25),
         dtype_mode=dtype_mode,
         cast_params=_parse_bool(os.environ.get("MRT_CAST_PARAMS"), True),
@@ -142,3 +155,8 @@ class ServerConfig:
   @property
   def assets_root(self) -> Path:
     return self.magenta_home / "magenta-rt-v3"
+
+  @property
+  def selectable_models(self) -> tuple[str, ...]:
+    """Default model first, then any other models enabled via MRT_MODELS."""
+    return tuple(dict.fromkeys((self.model_size, *self.models)))

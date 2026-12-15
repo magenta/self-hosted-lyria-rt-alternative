@@ -11,7 +11,12 @@
 
 substitutions:
   _IMAGE: ''
+  # Extra image to reuse layers from (e.g. the single-model image when adding
+  # models to the picker). Defaults to _IMAGE itself.
+  _CACHE_IMAGE: ''
   _MODEL_SIZE: mrt2_small
+  # Models offered in the in-app picker, semicolon separated ("" = just _MODEL_SIZE).
+  _MODELS: ''
   _PREFETCH_WEIGHTS: '1'
   _SMOKE_TEST: '0'
 
@@ -21,20 +26,30 @@ steps:
     entrypoint: bash
     args:
       - -c
-      - docker pull "${_IMAGE}" || echo "No cached image yet (first build)."
+      - |
+        docker pull "${_IMAGE}" || echo "No cached ${_IMAGE} yet."
+        if [ -n "${_CACHE_IMAGE}" ]; then
+          docker pull "${_CACHE_IMAGE}" || echo "No cached ${_CACHE_IMAGE} yet."
+        fi
 
   - id: build
     name: gcr.io/cloud-builders/docker
+    entrypoint: bash
     env:
       - DOCKER_BUILDKIT=1
     args:
-      - build
-      - --build-arg=MRT_MODEL_SIZE=${_MODEL_SIZE}
-      - --build-arg=PREFETCH_WEIGHTS=${_PREFETCH_WEIGHTS}
-      - --build-arg=BUILDKIT_INLINE_CACHE=1
-      - --cache-from=${_IMAGE}
-      - --tag=${_IMAGE}
-      - .
+      - -c
+      - |
+        CACHE_ARGS="--cache-from=${_IMAGE}"
+        if [ -n "${_CACHE_IMAGE}" ]; then CACHE_ARGS="$$CACHE_ARGS --cache-from=${_CACHE_IMAGE}"; fi
+        docker build \
+          --build-arg=MRT_MODEL_SIZE=${_MODEL_SIZE} \
+          --build-arg="MRT_MODELS=${_MODELS}" \
+          --build-arg=PREFETCH_WEIGHTS=${_PREFETCH_WEIGHTS} \
+          --build-arg=BUILDKIT_INLINE_CACHE=1 \
+          $$CACHE_ARGS \
+          --tag=${_IMAGE} \
+          .
 
   - id: smoke-test
     name: gcr.io/cloud-builders/docker

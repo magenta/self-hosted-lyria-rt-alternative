@@ -1,0 +1,6 @@
+{
+  "name": "Prompt DJ Kaoss",
+  "description": "Control real time music with an interactive Kaoss Pad-style surface.",
+  "requestFramePermissions": [],
+  "prompt": ""
+}

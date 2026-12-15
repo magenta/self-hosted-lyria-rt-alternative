@@ -194,11 +194,12 @@ def test_background_engine_loading_and_readiness_endpoints():
 
 def test_engine_load_failure_is_reported(monkeypatch):
   import app.server as server_mod
+  import app.streaming as streaming_mod
 
   def _boom(*_args, **_kwargs):
     raise RuntimeError("no GPU here")
 
-  monkeypatch.setattr(server_mod, "create_engine", _boom)
+  monkeypatch.setattr(streaming_mod, "create_engine", _boom)
   cfg = ServerConfig(mock_mode=False, host="127.0.0.1")
   with TestClient(server_mod.create_app(config=cfg)) as client:
     for _ in range(100):
@@ -237,7 +238,7 @@ def test_empty_prompt_update_keeps_previous_style():
 
 def test_paced_stream_stays_within_lead_of_real_time():
   """A fast engine must not race arbitrarily far ahead of playback."""
-  from app.server import StreamControl, paced_audio_stream
+  from app.server import ModelRegistry, StreamControl, paced_audio_stream
 
   cfg = ServerConfig(mock_mode=True, chunk_frames=5, stream_lead_ms=400)
   eng = MockMRT2Engine(cfg)
@@ -249,7 +250,8 @@ def test_paced_stream_stays_within_lead_of_real_time():
   async def run() -> tuple[float, float]:
     t0 = time.monotonic()
     audio_s = 0.0
-    async for pcm, metrics in paced_audio_stream(eng, cfg, ctl, lambda: False):
+    registry = ModelRegistry(cfg, preloaded=eng)
+    async for pcm, metrics, _model in paced_audio_stream(registry, cfg, ctl, lambda: False):
       assert len(pcm) == 5 * 1920 * 4
       audio_s += metrics.audio_ms / 1000.0
       if time.monotonic() - t0 >= 1.0:
@@ -264,7 +266,12 @@ def test_paced_stream_stays_within_lead_of_real_time():
 
 def test_client_buffer_report_reanchors_pacing():
   """If the browser reports an empty buffer (clock drift / stall), refill it."""
-  from app.server import StreamControl, apply_buffer_report, paced_audio_stream
+  from app.server import (
+      ModelRegistry,
+      StreamControl,
+      apply_buffer_report,
+      paced_audio_stream,
+  )
 
   cfg = ServerConfig(mock_mode=True, chunk_frames=5, stream_lead_ms=600)
   eng = MockMRT2Engine(cfg)
@@ -280,7 +287,8 @@ def test_client_buffer_report_reanchors_pacing():
     audio_s = 0.0
     reported_at = None
     audio_at_report = 0.0
-    async for _pcm, metrics in paced_audio_stream(eng, cfg, ctl, lambda: False):
+    registry = ModelRegistry(cfg, preloaded=eng)
+    async for _pcm, metrics, _model in paced_audio_stream(registry, cfg, ctl, lambda: False):
       audio_s += metrics.audio_ms / 1000.0
       elapsed = time.monotonic() - t0
       if reported_at is None and elapsed >= 0.5:
@@ -344,3 +352,81 @@ def test_http_stream_ends_with_idle_event():
     with client.stream("GET", f"/api/stream/{sid}") as resp:
       lines = [json.loads(line) for line in resp.iter_lines() if line]
     assert lines[-1] == {"event": "idle", "idle_minutes": 0.01}
+
+
+def _two_model_client(**overrides) -> TestClient:
+  cfg = ServerConfig(
+      mock_mode=True,
+      host="127.0.0.1",
+      models=("mrt2_small", "mrt2_base"),
+      **overrides,
+  )
+  return TestClient(create_app(config=cfg, engine=MockMRT2Engine(cfg)))
+
+
+def test_status_lists_selectable_models():
+  with _two_model_client() as client:
+    status = client.get("/api/status").json()
+    assert status["default_model"] == "mrt2_small"
+    assert list(status["models"]) == ["mrt2_small", "mrt2_base"]
+    assert status["models"]["mrt2_small"]["ready"] is True
+    assert status["models"]["mrt2_base"]["ready"] is False
+    assert status["models"]["mrt2_base"]["loading"] is False
+
+
+def test_switch_model_mid_stream_over_websocket():
+  """Playback continues on the old model, then switches once the new one loads."""
+  with _two_model_client(chunk_frames=2) as client:
+    with client.websocket_connect("/ws") as ws:
+      ready = ws.receive_json()
+      assert set(ready["models"]) == {"mrt2_small", "mrt2_base"}
+      ws.send_json({"type": "prompts", "prompts": [{"text": "Funk", "weight": 1.0}]})
+      ws.receive_json()
+      ws.send_json({"type": "play"})
+      ws.receive_json()
+
+      models_seen = []
+      requested = False
+      for _ in range(400):
+        msg = ws.receive()
+        text = msg.get("text")
+        if not text:
+          continue
+        data = json.loads(text)
+        if data["type"] == "telemetry":
+          models_seen.append(data["model"])
+          if not requested:
+            ws.send_json({"type": "model", "model": "mrt2_base"})
+            requested = True
+          elif data["model"] == "mrt2_base":
+            break
+        elif data["type"] == "model":
+          assert data["requested"] == "mrt2_base"
+      assert models_seen[0] == "mrt2_small"
+      assert models_seen[-1] == "mrt2_base"
+    status = client.get("/api/status").json()
+    assert status["models"]["mrt2_base"]["ready"] is True
+
+
+def test_unavailable_model_is_rejected():
+  with _make_client() as client:  # Single-model server.
+    with client.websocket_connect("/ws") as ws:
+      ws.receive_json()
+      ws.send_json({"type": "model", "model": "mrt2_base"})
+      err = ws.receive_json()
+      assert err["type"] == "error" and "not available" in err["message"]
+    sid = client.post("/api/session").json()["session_id"]
+    r = client.post(f"/api/session/{sid}/control", json={"type": "model", "model": "nope"})
+    assert r.status_code == 400
+
+
+def test_models_env_parsing(monkeypatch):
+  monkeypatch.setenv("MRT_MODEL_SIZE", "mrt2_small")
+  monkeypatch.setenv("MRT_MODELS", "mrt2_base, mrt2_small,mrt2_base")
+  cfg = ServerConfig.from_env()
+  assert cfg.selectable_models == ("mrt2_small", "mrt2_base")
+  monkeypatch.setenv("MRT_MODELS", "mrt2_huge")
+  with pytest.raises(ValueError):
+    ServerConfig.from_env()
+  monkeypatch.delenv("MRT_MODELS")
+  assert ServerConfig.from_env().selectable_models == ("mrt2_small",)

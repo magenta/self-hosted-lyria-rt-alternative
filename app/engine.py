@@ -16,12 +16,16 @@ stack with three latency optimizations critical for T4/L4 cloud GPUs:
 from __future__ import annotations
 
 from collections import OrderedDict
+import concurrent.futures
 import dataclasses
 import functools
 import hashlib
+import importlib.util
 import logging
 import math
 import os
+import platform
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -54,6 +58,9 @@ DEFAULT_UI_PROMPTS: tuple[str, ...] = (
     "Chiptune", "Lush Strings", "Sparkling Arpeggios", "Staccato Rhythms",
     "Punchy Kick", "Dubstep", "K Pop", "Neo Soul", "Trip Hop", "Thrash",
 )
+
+# MRT2 input channel for per-frame drum conditioning (-1 masked, 0 none, 1 drums).
+DRUM_TOKENS_KEY = "drum_pianoroll_tokens"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -147,15 +154,60 @@ class StyleCache:
     return emb
 
 
+class StyleEncoder:
+  """MusicCoCa text -> MRT2 style tokens, shared by every loaded model.
+
+  The TFLite interpreters are not thread-safe, so calls are serialized, and
+  text embeddings are LRU-cached per prompt string so dragging a knob only
+  re-blends cached vectors and re-runs the tiny RVQ quantizer.
+  """
+
+  def __init__(self, resource_dir: Any, use_mapper: bool = True):
+    from magenta_rt import musiccoca  # pylint: disable=import-outside-toplevel
+
+    self._lock = threading.Lock()
+    self._use_mapper = use_mapper
+    self._model = musiccoca.MusicCoCa(resource_dir=resource_dir, lazy=True)
+    self._cache = StyleCache(self._embed_text)
+    # Warm up the text encoder, mapper, and quantizer (skips audio models).
+    self.tokenize(self.embedding("ambient synth"))
+
+  @property
+  def music_coca(self) -> Any:
+    """The underlying `magenta_rt.musiccoca.MusicCoCa` (e.g. for MLX systems)."""
+    return self._model
+
+  def _embed_text(self, text: str) -> np.ndarray:
+    with self._lock:
+      return self._model.embed(text, use_mapper=self._use_mapper)
+
+  def embedding(self, text: str) -> np.ndarray:
+    return self._cache.get_embedding(text)
+
+  def tokenize(self, embedding: np.ndarray) -> list[int]:
+    with self._lock:
+      return [int(t) for t in self._model.tokenize(embedding).tolist()]
+
+  def encode(self, prompts: list[WeightedPrompt]) -> dict[str, Any]:
+    if not prompts:
+      return {"active": False, "tokens": None}
+    blended = blend_style_embeddings(
+        [(self.embedding(p.text), p.weight) for p in prompts]
+    )
+    if blended is None:
+      return {"active": False, "tokens": None}
+    return {"active": True, "tokens": self.tokenize(blended)}
+
+
 class BaseStreamingEngine:
   """Common interface for real GPU MRT2 and local Mock streaming engines."""
 
   sample_rate: int = SAMPLE_RATE
   channels: int = CHANNELS
 
-  def __init__(self, config: ServerConfig):
+  def __init__(self, config: ServerConfig, model_size: str | None = None):
     self.config = config
-    self.model_size = config.model_size
+    self.model_size = model_size or config.model_size
     self.device_name = "unknown"
     self.compute_dtype_name = "unknown"
     self.warmup_rtf: float | None = None
@@ -172,13 +224,20 @@ class BaseStreamingEngine:
       state: Any,
       conditioning: Any,
       frames: int | None = None,
+      sampling: dict[str, Any] | None = None,
   ) -> tuple[bytes, Any, ChunkMetrics]:
+    """Generate `frames` x 40 ms of int16 stereo audio.
+
+    `sampling` holds optional per-stream overrides of the server defaults:
+    `temperature`, `top_k`, `cfg_musiccoca` (style guidance) and the
+    experimental `drums` (MRT2 drum conditioning: 0 = no drum onsets, 1 = drum
+    onsets; with the default drum guidance it has little audible effect).
+    """
     raise NotImplementedError
 
   def status_dict(self) -> dict[str, Any]:
     return {
         "model_size": self.model_size,
-        "available_models": ["mrt2_small", "mrt2_base"],
         "device": self.device_name,
         "compute_dtype": self.compute_dtype_name,
         "sample_rate": self.sample_rate,
@@ -195,13 +254,18 @@ class BaseStreamingEngine:
 class MockMRT2Engine(BaseStreamingEngine):
   """Deterministic polyphonic synth engine for CPU tests without GPU weights."""
 
-  def __init__(self, config: ServerConfig):
-    super().__init__(config)
+  def __init__(self, config: ServerConfig, model_size: str | None = None):
+    super().__init__(config, model_size)
     self.device_name = "CPU (Mock Synth)"
     self.compute_dtype_name = "float32"
     self._cache = StyleCache(self._mock_embed)
     self.warmup_rtf = 0.05
     self.warmup_ms_per_frame = 2.0
+    self.last_sampling: dict[str, Any] = {}
+    # Test hook: simulate slow model loading (e.g. MRT_MOCK_LOAD_SECONDS=5).
+    delay_s = float(os.environ.get("MRT_MOCK_LOAD_SECONDS", "0") or 0)
+    if delay_s > 0 and self.model_size != config.model_size:
+      time.sleep(min(delay_s, 60.0))
 
   @staticmethod
   def _mock_embed(text: str) -> np.ndarray:
@@ -243,12 +307,14 @@ class MockMRT2Engine(BaseStreamingEngine):
       state: Any,
       conditioning: Any,
       frames: int | None = None,
+      sampling: dict[str, Any] | None = None,
   ) -> tuple[bytes, Any, ChunkMetrics]:
     t0 = time.perf_counter()
     n_frames = frames or self.config.chunk_frames
     n_samples = n_frames * SAMPLES_PER_FRAME
     if state is None:
       state = self.init_state()
+    self.last_sampling = dict(sampling or {})  # Inspected by tests.
 
     idx0 = state["sample_index"]
     t = (np.arange(n_samples, dtype=np.float32) + idx0) / SAMPLE_RATE
@@ -293,9 +359,11 @@ class MRT2JaxEngine(BaseStreamingEngine):
   def __init__(
       self,
       config: ServerConfig,
+      model_size: str | None = None,
+      style_encoder: StyleEncoder | None = None,
       status_callback: StatusCallback | None = None,
   ):
-    super().__init__(config)
+    super().__init__(config, model_size)
     self._status_callback = status_callback
 
     # Set MAGENTA_HOME & JAX compilation cache before importing magenta_rt/jax.
@@ -304,10 +372,10 @@ class MRT2JaxEngine(BaseStreamingEngine):
       config.jax_cache_dir.mkdir(parents=True, exist_ok=True)
       os.environ["JAX_COMPILATION_CACHE_DIR"] = str(config.jax_cache_dir)
 
-    self._report(f"Fetching {config.model_size} + MusicCoCa weights")
+    self._report(f"Fetching {self.model_size} + MusicCoCa weights")
     checkpoint_path = ensure_mrt2_assets(
         assets_root=config.assets_root,
-        model_size=config.model_size,
+        model_size=self.model_size,
         source=config.download_source,
     )
 
@@ -315,7 +383,6 @@ class MRT2JaxEngine(BaseStreamingEngine):
     import flax.traverse_util as flaxtu  # pylint: disable=import-outside-toplevel
     import jax  # pylint: disable=import-outside-toplevel
     import jax.numpy as jnp  # pylint: disable=import-outside-toplevel
-    from magenta_rt import musiccoca  # pylint: disable=import-outside-toplevel
     from magenta_rt import paths as mrt_paths  # pylint: disable=import-outside-toplevel
     from magenta_rt.config import MUSICCOCA  # pylint: disable=import-outside-toplevel
     from magenta_rt.jax import model as model_configs  # pylint: disable=import-outside-toplevel
@@ -343,14 +410,14 @@ class MRT2JaxEngine(BaseStreamingEngine):
     self.compute_dtype_name = jnp.dtype(compute_dtype).name
     logger.info(
         "Initializing MRT2 (%s) on %s with compute_dtype=%s (cast_params=%s)",
-        config.model_size,
+        self.model_size,
         self.device_name,
         self.compute_dtype_name,
         config.cast_params,
     )
 
     # Instantiate model config with GPU-appropriate compute_dtype.
-    model_cls = model_configs.get_model_class(config.model_size)
+    model_cls = model_configs.get_model_class(self.model_size)
     self._model = model_cls()
     self._model.compute_dtype = compute_dtype
 
@@ -367,21 +434,17 @@ class MRT2JaxEngine(BaseStreamingEngine):
         spectrostream=spectrostream_config,
     ).make()
 
-    # Load MusicCoCa TFLite text encoder + pMF mapper + RVQ quantizer.
-    # TFLite interpreters are not thread-safe, so every call is serialized.
-    self._report("Loading MusicCoCa text encoder")
-    self._style_lock = threading.Lock()
-    self._style_model = musiccoca.MusicCoCa(
-        resource_dir=config.assets_root / "resources" / "musiccoca",
-        lazy=True,
-    )
-    # Warm up text encoder, mapper, and quantizer (skips audio-only models).
-    self._style_cache = StyleCache(self._embed_text)
-    self._tokenize_style(self._style_cache.get_embedding("ambient synth"))
+    # MusicCoCa (text -> style tokens) is shared when several models are loaded.
+    if style_encoder is None:
+      self._report("Loading MusicCoCa text encoder")
+      style_encoder = StyleEncoder(
+          config.assets_root / "resources" / "musiccoca", config.use_mapper
+      )
+    self.style_encoder = style_encoder
 
     # Stream-load safetensors tensor-by-tensor onto GPU to minimize peak host RAM
     # and optionally downcast large Depthformer 2D+ kernels to compute_dtype.
-    self._report(f"Loading {config.model_size} checkpoint onto {self.device_name}")
+    self._report(f"Loading {self.model_size} checkpoint onto {self.device_name}")
     logger.info("Loading checkpoint %s ...", checkpoint_path)
     t_load = time.perf_counter()
     flat_params: dict[tuple[str, ...], Any] = {}
@@ -436,14 +499,6 @@ class MRT2JaxEngine(BaseStreamingEngine):
       except Exception:  # pylint: disable=broad-exception-caught
         logger.debug("status_callback failed", exc_info=True)
 
-  def _embed_text(self, text: str) -> np.ndarray:
-    with self._style_lock:
-      return self._style_model.embed(text, use_mapper=self.config.use_mapper)
-
-  def _tokenize_style(self, embedding: np.ndarray) -> list[int]:
-    with self._style_lock:
-      return [int(t) for t in self._style_model.tokenize(embedding).tolist()]
-
   @staticmethod
   def _resolve_compute_dtype(dtype_mode: str, device_name: str, jnp: Any) -> Any:
     if dtype_mode == "float16":
@@ -460,7 +515,19 @@ class MRT2JaxEngine(BaseStreamingEngine):
       return jnp.float32
     return jnp.bfloat16
 
-  def _build_conditioning(self, style_tokens: list[int] | None):
+  def _build_conditioning(
+      self, style_tokens: list[int] | None, sampling: dict[str, Any] | None = None
+  ):
+    """Conditioning tokens + sampler constants for one chunk.
+
+    `sampling` holds optional per-stream overrides (see `SAMPLING_KEYS`). They
+    are runtime values of the compiled step, so changing them never recompiles.
+    """
+    sampling = sampling or {}
+    scales = dict(self._cfg_scales)
+    if sampling.get("cfg_musiccoca") is not None:
+      scales["musiccoca"] = float(sampling["cfg_musiccoca"])
+    drums = sampling.get("drums")
     cond_list: list[int] = []
     offsets: list[int] = []
     for cfg in self._model.input_configs:
@@ -472,13 +539,15 @@ class MRT2JaxEngine(BaseStreamingEngine):
       elif cfg.cfg_scale_keys:
         tokens = [
             self._discretize_cfg(
-                self._cfg_scales.get(scale_key, 3.0),
+                scales.get(scale_key, 3.0),
                 cfg.step,
                 cfg.codebook_size - 1,
                 cfg.cfg_min,
             )
             for scale_key in cfg.cfg_scale_keys
         ][: cfg.rvq_truncation_level]
+      elif cfg.key == DRUM_TOKENS_KEY and drums in (0, 1):
+        tokens = [int(drums)] * cfg.rvq_truncation_level  # 0 = no drums, 1 = drums
       else:
         tokens = [-1] * cfg.rvq_truncation_level
       cond_list.extend(tokens)
@@ -486,9 +555,11 @@ class MRT2JaxEngine(BaseStreamingEngine):
 
     cond = np.array(cond_list, dtype=np.int32) + np.array(offsets, dtype=np.int32)
     block = self._sl.Sequence.from_values(cond.reshape(1, 1, -1))
+    temperature = sampling.get("temperature", self.config.temperature)
+    top_k = sampling.get("top_k", self.config.top_k)
     constants = {
-        "temperature": self._jnp.array([self.config.temperature], dtype=self._jnp.float32),
-        "top_k": self._jnp.array([self.config.top_k], dtype=self._jnp.int32),
+        "temperature": self._jnp.array([temperature], dtype=self._jnp.float32),
+        "top_k": self._jnp.array([top_k], dtype=self._jnp.int32),
     }
     return block, constants
 
@@ -564,7 +635,7 @@ class MRT2JaxEngine(BaseStreamingEngine):
     self._report("Caching prompt embeddings")
     t_emb = time.perf_counter()
     for text in DEFAULT_UI_PROMPTS:
-      self._style_cache.get_embedding(text)
+      self.style_encoder.embedding(text)  # Instant if another model cached them.
     logger.info(
         "Cached %d default prompt embeddings in %.1fs",
         len(DEFAULT_UI_PROMPTS),
@@ -576,20 +647,14 @@ class MRT2JaxEngine(BaseStreamingEngine):
       return self._jit_init_state(self._params, {})
 
   def encode_prompts(self, prompts: list[WeightedPrompt]) -> dict[str, Any]:
-    if not prompts:
-      return {"active": False, "tokens": None}
-    weighted = [(self._style_cache.get_embedding(p.text), p.weight) for p in prompts]
-    blended = blend_style_embeddings(weighted)
-    if blended is None:
-      return {"active": False, "tokens": None}
-    tokens = self._tokenize_style(blended)
-    return {"active": True, "tokens": tokens}
+    return self.style_encoder.encode(prompts)
 
   def generate_chunk_pcm16(
       self,
       state: Any,
       conditioning: Any,
       frames: int | None = None,
+      sampling: dict[str, Any] | None = None,
   ) -> tuple[bytes, Any, ChunkMetrics]:
     n_frames = frames or self.config.chunk_frames
     audio_ms = n_frames * FRAME_MS
@@ -602,7 +667,7 @@ class MRT2JaxEngine(BaseStreamingEngine):
           ChunkMetrics(n_frames, audio_ms, 0.0, 0.0, 0.0),
       )
 
-    block, constants = self._build_conditioning(conditioning.get("tokens"))
+    block, constants = self._build_conditioning(conditioning.get("tokens"), sampling)
     with self._gpu_lock:
       if state is None:
         state = self._jit_init_state(self._params, {})
@@ -629,12 +694,206 @@ class MRT2JaxEngine(BaseStreamingEngine):
     return pcm.tobytes(), state, metrics
 
 
+def _mlx_available() -> bool:
+  """True on Apple Silicon Macs with MLX installed."""
+  if sys.platform != "darwin" or platform.machine() != "arm64":
+    return False
+  return importlib.util.find_spec("mlx") is not None
+
+
+class MRT2MlxEngine(BaseStreamingEngine):
+  """Magenta RealTime 2 on Apple Silicon: MLX on the Metal GPU, 8-bit weights.
+
+  Uses `magenta_rt.mlx.system.MagentaRTSystem` (same checkpoints as JAX). MLX
+  arrays are bound to the thread that created them, so every MLX call runs on
+  one dedicated worker thread.
+  """
+
+  def __init__(
+      self,
+      config: ServerConfig,
+      model_size: str | None = None,
+      style_encoder: StyleEncoder | None = None,
+      status_callback: StatusCallback | None = None,
+  ):
+    super().__init__(config, model_size)
+    self._status_callback = status_callback
+    os.environ["MAGENTA_HOME"] = str(config.magenta_home)
+    self._report(f"Fetching {self.model_size} + MusicCoCa weights")
+    ensure_mrt2_assets(
+        assets_root=config.assets_root,
+        model_size=self.model_size,
+        source=config.download_source,
+    )
+    if style_encoder is None:
+      self._report("Loading MusicCoCa text encoder")
+      style_encoder = StyleEncoder(
+          config.assets_root / "resources" / "musiccoca", config.use_mapper
+      )
+    self.style_encoder = style_encoder
+    self._worker = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix=f"mlx-{self.model_size}"
+    )
+    self._worker.submit(self._load).result()
+    self._report("ready")
+
+  def _report(self, stage: str) -> None:
+    logger.info("[MRT2 load] %s", stage)
+    if self._status_callback is not None:
+      try:
+        self._status_callback(stage)
+      except Exception:  # pylint: disable=broad-exception-caught
+        logger.debug("status_callback failed", exc_info=True)
+
+  def _load(self) -> None:
+    self._report("Importing MLX / Magenta RT")
+    import mlx.core as mx  # pylint: disable=import-outside-toplevel
+    from magenta_rt import paths as mrt_paths  # pylint: disable=import-outside-toplevel
+    from magenta_rt.config import MUSICCOCA  # pylint: disable=import-outside-toplevel
+    from magenta_rt.mlx.system import MagentaRTSystem  # pylint: disable=import-outside-toplevel
+
+    mrt_paths.set_magenta_home(self.config.assets_root)
+    bits = int(os.environ.get("MRT_MLX_BITS", "8") or 0)
+    self.device_name = f"Apple GPU (MLX {getattr(mx, '__version__', '')})".replace(" )", ")")
+    self.compute_dtype_name = f"int{bits}" if bits else "float"
+    self._musiccoca_key = MUSICCOCA.key
+
+    self._report(f"Loading {self.model_size} onto the Apple GPU")
+    t0 = time.perf_counter()
+    self._system = MagentaRTSystem(
+        size=self.model_size,
+        style_model=self.style_encoder.music_coca,
+        temperature=self.config.temperature,
+        top_k=self.config.top_k,
+        cfg_scales={
+            "musiccoca": self.config.cfg_musiccoca,
+            "notes": self.config.cfg_notes,
+            "drums": self.config.cfg_drums,
+        },
+        bits=bits or None,
+    )
+    logger.info("Loaded %s with MLX in %.1fs", self.model_size, time.perf_counter() - t0)
+    self._token_counts = {
+        c.key: c.rvq_truncation_level
+        for c in self._system._model.input_configs  # pylint: disable=protected-access
+    }
+
+    self._report("Warming up")
+    warm_cond = self.style_encoder.encode([WeightedPrompt("ambient synth pads", 1.0)])
+    state = None
+    timings = []
+    for _ in range(4):
+      _, state, metrics = self._generate(
+          state, warm_cond["tokens"], self.config.chunk_frames, {}
+      )
+      timings.append(metrics)
+    best = min(timings[1:], key=lambda m: m.rtf)
+    self.warmup_rtf = round(best.rtf, 3)
+    self.warmup_ms_per_frame = round(best.ms_per_frame, 2)
+    logger.info(
+        "Warmup benchmark (%s on %s): %.1f ms/frame (RTF=%.3f, target < 1.0)",
+        self.model_size, self.device_name, best.ms_per_frame, best.rtf,
+    )
+    self._report("Caching prompt embeddings")
+    for text in DEFAULT_UI_PROMPTS:
+      self.style_encoder.embedding(text)
+
+  def _generate(
+      self,
+      state: Any,
+      style_tokens: list[int] | None,
+      n_frames: int,
+      sampling: dict[str, Any],
+  ) -> tuple[bytes, Any, ChunkMetrics]:
+    conditioning: dict[str, list[int]] = {}
+    if style_tokens is not None:
+      n = self._token_counts[self._musiccoca_key]
+      tokens = list(style_tokens)[:n]
+      conditioning[self._musiccoca_key] = tokens + [-1] * (n - len(tokens))
+    drums = sampling.get("drums")
+    if drums in (0, 1) and DRUM_TOKENS_KEY in self._token_counts:
+      conditioning[DRUM_TOKENS_KEY] = [int(drums)] * self._token_counts[DRUM_TOKENS_KEY]
+    cfg_scales = None
+    if sampling.get("cfg_musiccoca") is not None:
+      cfg_scales = {"musiccoca": float(sampling["cfg_musiccoca"])}
+
+    t0 = time.perf_counter()
+    waveform, state = self._system.generate(
+        conditioning=conditioning,
+        cfg_scales=cfg_scales,
+        temperature=sampling.get("temperature"),
+        top_k=sampling.get("top_k"),
+        frames=n_frames,
+        state=state,
+    )
+    gen_ms = (time.perf_counter() - t0) * 1000.0
+    # The sampler emits int16 values; generate() scaled them by 1/32768.
+    samples = np.asarray(waveform.samples, dtype=np.float32)
+    pcm = np.clip(np.round(samples * 32768.0), -32768, 32767).astype("<i2")
+    audio_ms = n_frames * FRAME_MS
+    metrics = ChunkMetrics(
+        frames=n_frames,
+        audio_ms=audio_ms,
+        gen_ms=gen_ms,
+        ms_per_frame=gen_ms / n_frames,
+        rtf=gen_ms / audio_ms,
+    )
+    return np.ascontiguousarray(pcm).tobytes(), state, metrics
+
+  def init_state(self) -> Any:
+    return None  # generate() starts a fresh streaming state.
+
+  def encode_prompts(self, prompts: list[WeightedPrompt]) -> dict[str, Any]:
+    return self.style_encoder.encode(prompts)
+
+  def generate_chunk_pcm16(
+      self,
+      state: Any,
+      conditioning: Any,
+      frames: int | None = None,
+      sampling: dict[str, Any] | None = None,
+  ) -> tuple[bytes, Any, ChunkMetrics]:
+    n_frames = frames or self.config.chunk_frames
+    if not conditioning or not conditioning.get("active", False):
+      silence = np.zeros((n_frames * SAMPLES_PER_FRAME, CHANNELS), dtype=np.int16)
+      return silence.tobytes(), state, ChunkMetrics(n_frames, n_frames * FRAME_MS, 0.0, 0.0, 0.0)
+    return self._worker.submit(
+        self._generate, state, conditioning.get("tokens"), n_frames, dict(sampling or {})
+    ).result()
+
+
+def resolve_backend() -> str:
+  """MRT_BACKEND: "jax" (NVIDIA GPU / CPU), "mlx" (Apple Silicon), or "auto"."""
+  backend = os.environ.get("MRT_BACKEND", "auto").strip().lower()
+  if backend == "auto":
+    return "mlx" if _mlx_available() else "jax"
+  if backend not in ("jax", "mlx"):
+    raise ValueError(f"Invalid MRT_BACKEND={backend!r}. Expected auto, jax or mlx.")
+  return backend
+
+
 def create_engine(
     config: ServerConfig,
     status_callback: StatusCallback | None = None,
+    model_size: str | None = None,
+    style_encoder: StyleEncoder | None = None,
 ) -> BaseStreamingEngine:
-  """Factory selecting MockMRT2Engine or real MRT2JaxEngine."""
+  """Factory selecting MockMRT2Engine, MRT2MlxEngine or MRT2JaxEngine.
+
+  Args:
+    config: Server configuration.
+    status_callback: Receives human-readable loading stages.
+    model_size: Model to load (defaults to `config.model_size`).
+    style_encoder: Shared MusicCoCa encoder from an already-loaded model.
+  """
   if config.mock_mode:
-    logger.info("Starting in MRT_MOCK=1 mode (CPU synthetic audio)")
-    return MockMRT2Engine(config)
-  return MRT2JaxEngine(config, status_callback=status_callback)
+    logger.info("Starting %s in MRT_MOCK=1 mode (CPU synthetic audio)",
+                model_size or config.model_size)
+    return MockMRT2Engine(config, model_size)
+  engine_cls = MRT2MlxEngine if resolve_backend() == "mlx" else MRT2JaxEngine
+  return engine_cls(
+      config,
+      model_size=model_size,
+      style_encoder=style_encoder,
+      status_callback=status_callback,
+  )

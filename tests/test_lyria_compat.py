@@ -1,0 +1,305 @@
+"""Lyria RealTime-compatible endpoints (/api/live-ws, /ws/music) on the mock engine."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import socket
+import threading
+import time
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+import websockets
+
+from app.config import ServerConfig
+from app.engine import MockMRT2Engine
+from app.lyria_compat import (
+    AUDIO_MIME,
+    BUSY_MESSAGE,
+    clean_weighted_prompts,
+    map_generation_config,
+)
+from app.server import APPS_DIR, create_app
+
+CHUNK_BYTES = 5 * 1920 * 2 * 2  # chunk_frames=5 of 40 ms, stereo int16.
+PROMPTS = [{"text": "Bossa Nova", "weight": 1.0}, {"text": "Lush Strings", "weight": 0.5}]
+
+
+@contextlib.contextmanager
+def live_server(**overrides):
+  """Real Uvicorn server on 127.0.0.1 (WebSocket clients get real timeouts)."""
+  with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+  cfg = ServerConfig(mock_mode=True, host="127.0.0.1", port=port, **overrides)
+  eng = MockMRT2Engine(cfg)
+  app = create_app(config=cfg, engine=eng)
+  server = uvicorn.Server(
+      uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+  )
+  thread = threading.Thread(target=server.run, daemon=True)
+  thread.start()
+  for _ in range(100):
+    if server.started:
+      break
+    time.sleep(0.05)
+  try:
+    yield f"127.0.0.1:{port}", eng, app
+  finally:
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+def cookie(cid: str, **extra: str) -> dict[str, str]:
+  parts = [f"mrt_cid={cid}"] + [f"{k}={v}" for k, v in extra.items()]
+  return {"Cookie": "; ".join(parts)}
+
+
+async def recv_json(ws, timeout: float = 5.0) -> dict[str, Any]:
+  return json.loads(await asyncio.wait_for(ws.recv(), timeout))
+
+
+async def genai_connect(host: str, headers: dict[str, str] | None = None):
+  ws = await websockets.connect(f"ws://{host}/api/live-ws", additional_headers=headers)
+  await ws.send(json.dumps({"type": "connect_music", "model": "models/lyria-realtime-exp"}))
+  assert (await recv_json(ws)) == {"type": "connected"}
+  assert (await recv_json(ws)) == {"type": "message", "data": {"setupComplete": {}}}
+  return ws
+
+
+async def genai_send(ws, kind: str, params: dict[str, Any] | None = None) -> None:
+  msg: dict[str, Any] = {"type": kind}
+  if params is not None:
+    msg["params"] = params
+  await ws.send(json.dumps(msg))
+
+
+def genai_audio(msg: dict[str, Any]) -> bytes | None:
+  chunks = msg.get("data", {}).get("serverContent", {}).get("audioChunks")
+  if msg.get("type") != "message" or not chunks:
+    return None
+  assert chunks[0]["mimeType"] == AUDIO_MIME
+  return base64.b64decode(chunks[0]["data"])
+
+
+async def count_audio(ws, seconds: float, audio_of=genai_audio) -> int:
+  """Number of audio chunks received within `seconds`."""
+  count, deadline = 0, time.monotonic() + seconds
+  while (left := deadline - time.monotonic()) > 0:
+    try:
+      msg = json.loads(await asyncio.wait_for(ws.recv(), left))
+    except asyncio.TimeoutError:
+      break
+    if audio_of(msg) is not None:
+      count += 1
+  return count
+
+
+def test_generation_config_mapping():
+  sampling, ignored = map_generation_config({
+      "temperature": 1.1, "topK": 50.4, "guidance": 9.0, "muteDrums": True,
+      "bpm": 120, "scale": "SCALE_UNSPECIFIED", "muteBass": False, "seed": 3,
+  })
+  assert sampling == {"temperature": 1.1, "top_k": 50, "cfg_musiccoca": 6.0}
+  assert ignored == ["bpm", "muteDrums", "seed"]
+  assert map_generation_config({}) == ({}, [])
+  assert map_generation_config(None) == ({}, [])
+  assert map_generation_config({"temperature": "hot", "topK": True})[0] == {}
+
+
+def test_weighted_prompt_cleaning_keeps_ratios():
+  prompts = clean_weighted_prompts([
+      {"text": "Techno", "weight": 8.0}, {"text": "Jazz", "weight": 4.0},
+      {"text": "", "weight": 1.0}, {"text": "Muted", "weight": 0}, "junk",
+  ])
+  assert [(p.text, p.weight) for p in prompts] == [("Techno", 2.0), ("Jazz", 1.0)]
+  assert clean_weighted_prompts("nope") is None
+  many = [{"text": f"p{i}", "weight": i + 1.0} for i in range(20)]
+  assert len(clean_weighted_prompts(many)) == 16
+
+
+def test_genai_proxy_session_streams_and_maps_config():
+  async def run(host, eng):
+    ws = await genai_connect(host)
+    await genai_send(ws, "setWeightedPrompts", {"weightedPrompts": PROMPTS})
+    await genai_send(ws, "setMusicGenerationConfig", {"musicGenerationConfig": {
+        "temperature": 1.1, "topK": 50, "guidance": 4.5, "bpm": 120}})
+    await genai_send(ws, "play")
+    warning, audio = None, []
+    while len(audio) < 3:
+      msg = await recv_json(ws)
+      if "warning" in msg.get("data", {}):
+        warning = msg["data"]["warning"]
+      elif (pcm := genai_audio(msg)) is not None:
+        audio.append(pcm)
+    assert warning and "bpm" in warning
+    assert all(len(pcm) == CHUNK_BYTES for pcm in audio)
+    assert any(pcm.strip(b"\x00") for pcm in audio)  # Not silence.
+    assert eng.last_sampling == {"temperature": 1.1, "top_k": 50, "cfg_musiccoca": 4.5}
+
+    await genai_send(ws, "pause")
+    await count_audio(ws, 0.5)  # Drain chunks already in flight.
+    assert await count_audio(ws, 0.6) == 0
+    await genai_send(ws, "play")
+    assert await count_audio(ws, 1.0) > 0
+    await genai_send(ws, "close")
+    await ws.wait_closed()
+
+  with live_server() as (host, eng, _):
+    asyncio.run(run(host, eng))
+
+
+def test_music_ws_protocol_streams_audio():
+  async def run(host):
+    async with websockets.connect(f"ws://{host}/ws/music") as ws:
+      assert (await recv_json(ws)) == {"type": "setupComplete"}
+      await ws.send(json.dumps({"type": "setMusicGenerationConfig",
+                                "musicGenerationConfig": {"guidance": 6.0}}))
+      await ws.send(json.dumps({"type": "setWeightedPrompts", "weightedPrompts": PROMPTS}))
+      await ws.send(json.dumps({"type": "play"}))
+      msg = await recv_json(ws)
+      assert msg["type"] == "audioChunk"
+      assert len(base64.b64decode(msg["data"])) == CHUNK_BYTES
+
+  with live_server() as (host, _, _):
+    asyncio.run(run(host))
+
+
+def test_gemini_live_connect_is_rejected():
+  async def run(host):
+    async with websockets.connect(f"ws://{host}/api/live-ws") as ws:
+      await ws.send(json.dumps({"type": "connect", "model": "gemini-live"}))
+      msg = await recv_json(ws)
+      assert msg["type"] == "error" and "music" in msg["message"]
+      await asyncio.wait_for(ws.wait_closed(), 5)
+
+  with live_server() as (host, _, _):
+    asyncio.run(run(host))
+
+
+def test_same_browser_hands_stream_to_newest_player():
+  async def run(host):
+    a = await genai_connect(host, cookie("browser-one-aaaaaaaa"))
+    b = await genai_connect(host, cookie("browser-one-aaaaaaaa"))
+    for ws in (a, b):
+      await genai_send(ws, "setWeightedPrompts", {"weightedPrompts": PROMPTS})
+    await genai_send(a, "play")
+    assert await count_audio(a, 0.6) > 0
+    await genai_send(b, "play")  # Same browser: takes over instead of "busy".
+    assert await count_audio(b, 0.8) > 0
+    await count_audio(a, 0.3)
+    assert await count_audio(a, 0.6) == 0
+    async with httpx.AsyncClient() as http:
+      assert (await http.get(f"http://{host}/api/status")).json()["active_streams"] == 1
+    await a.close()
+    await b.close()
+
+  with live_server() as (host, _, _):
+    asyncio.run(run(host))
+
+
+def test_other_browser_is_refused_while_busy():
+  async def run(host):
+    a = await genai_connect(host, cookie("browser-one-aaaaaaaa"))
+    b = await genai_connect(host, cookie("browser-two-bbbbbbbb"))
+    for ws in (a, b):
+      await genai_send(ws, "setWeightedPrompts", {"weightedPrompts": PROMPTS})
+    await genai_send(a, "play")
+    assert await count_audio(a, 0.5) > 0
+    await genai_send(b, "play")
+    msg = await recv_json(b)
+    assert msg == {"type": "error", "message": BUSY_MESSAGE}
+    await genai_send(a, "pause")  # Frees the slot...
+    await asyncio.sleep(0.1)
+    await genai_send(b, "play")  # ...so the other browser can play now.
+    assert await count_audio(b, 0.8) > 0
+    await a.close()
+    await b.close()
+
+  with live_server() as (host, _, _):
+    asyncio.run(run(host))
+
+
+def test_lyria_app_takes_over_this_browsers_prompt_dj_tab():
+  async def run(host):
+    headers = cookie("browser-one-aaaaaaaa")
+    ui = await websockets.connect(f"ws://{host}/ws", additional_headers=headers)
+    assert (await recv_json(ui))["type"] == "ready"
+    await ui.send(json.dumps({"type": "prompts", "prompts": PROMPTS}))
+    await ui.send(json.dumps({"type": "play"}))
+    app = await genai_connect(host, headers)
+    await genai_send(app, "setWeightedPrompts", {"weightedPrompts": PROMPTS})
+    await genai_send(app, "play")
+    preempted = False
+    for _ in range(100):
+      raw = await asyncio.wait_for(ui.recv(), 5)
+      if isinstance(raw, str) and json.loads(raw)["type"] == "preempted":
+        preempted = True
+        break
+    assert preempted
+    assert await count_audio(app, 0.8) > 0
+    await ui.close()
+    await app.close()
+
+  with live_server() as (host, _, _):
+    asyncio.run(run(host))
+
+
+def test_model_cookie_and_model_endpoint():
+  async def run(host, app):
+    cid = "browser-one-aaaaaaaa"
+    ws = await genai_connect(host, cookie(cid, mrt_model="mrt2_base"))
+    async with httpx.AsyncClient() as http:
+      status = (await http.get(f"http://{host}/api/status")).json()
+      assert status["models"]["mrt2_base"]["stage"] != "not loaded"
+      await genai_send(ws, "setWeightedPrompts", {"weightedPrompts": PROMPTS})
+      await genai_send(ws, "play")
+      assert await count_audio(ws, 0.8) > 0
+      (session,) = app.state.slots.sessions(f"c:{cid}", kind="lyria")
+      assert session.ctl.active_model == "mrt2_base"  # From the cookie.
+      r = await http.post(f"http://{host}/api/model", json={"model": "mrt2_small"},
+                          headers=cookie(cid))
+      assert r.status_code == 200 and "mrt_model=mrt2_small" in r.headers["set-cookie"]
+      assert await count_audio(ws, 0.8) > 0  # Keeps playing across the switch.
+      assert session.ctl.active_model == "mrt2_small"
+      bad = await http.post(f"http://{host}/api/model", json={"model": "lyria"})
+      assert bad.status_code == 400
+    await ws.close()
+
+  with live_server(models=("mrt2_small", "mrt2_base")) as (host, _, app):
+    asyncio.run(run(host, app))
+
+
+def test_idle_music_ws_session_explains_and_closes():
+  async def run(host):
+    async with websockets.connect(f"ws://{host}/ws/music") as ws:
+      assert (await recv_json(ws)) == {"type": "setupComplete"}
+      msg = await recv_json(ws, timeout=5)
+      assert msg["type"] == "error" and "Reload" in msg["message"]
+      await asyncio.wait_for(ws.wait_closed(), 5)
+      assert ws.close_code == 4000
+
+  with live_server(idle_disconnect_s=0.5) as (host, _, _):
+    asyncio.run(run(host))
+
+
+def test_browser_cookie_and_app_csp():
+  cfg = ServerConfig(mock_mode=True, host="127.0.0.1")
+  from fastapi.testclient import TestClient  # pylint: disable=import-outside-toplevel
+  with TestClient(create_app(config=cfg, engine=MockMRT2Engine(cfg))) as client:
+    r = client.get("/")
+    assert "mrt_cid=" in r.headers["set-cookie"] and "httponly" in r.headers["set-cookie"].lower()
+    assert "unsafe-inline" not in r.headers["Content-Security-Policy"]
+    assert "set-cookie" not in client.get("/api/status").headers
+    if not (APPS_DIR / "promptdj" / "index.html").exists():
+      pytest.skip("frontends not built (cd frontends && npm install && npm run build)")
+    for app in ("promptdj", "promptdj-midi", "prompt-dj-kaoss", "lyria-snake"):
+      page = client.get(f"/apps/{app}/")
+      assert page.status_code == 200 and "/static/switcher.js" in page.text
+      csp = page.headers["Content-Security-Policy"]
+      assert "script-src 'self';" in csp and "style-src 'self' 'unsafe-inline'" in csp
