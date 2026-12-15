@@ -11,10 +11,12 @@ import dataclasses
 import hmac
 import json
 import logging
+import math
 from pathlib import Path
 import secrets
+import threading
 import time
-from typing import Any
+from typing import Any, AsyncIterator, Callable
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,7 +26,9 @@ import uvicorn
 
 from app.config import ServerConfig, VALID_MODEL_SIZES
 from app.engine import (
+    FRAME_MS,
     BaseStreamingEngine,
+    ChunkMetrics,
     WeightedPrompt,
     create_engine,
     sanitize_prompts,
@@ -37,7 +41,7 @@ _ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "HEAD", "OPTIONS"})
 
 
 class RateLimiter:
-  """Lightweight in-memory per-IP token bucket for API & WS control abuse prevention."""
+  """Lightweight in-memory sliding-window limiter for API & WS abuse prevention."""
 
   def __init__(self, max_requests: int = 120, window_seconds: float = 60.0):
     self._max_requests = max_requests
@@ -57,15 +61,52 @@ class RateLimiter:
 
 
 @dataclasses.dataclass
-class HttpStreamSession:
-  """State for an HTTP-streaming fallback session (e.g., Colab iframe proxy)."""
+class StreamControl:
+  """Mutable playback controls shared by a client connection and its generator."""
 
-  session_id: str
-  prompts: list[WeightedPrompt] = dataclasses.field(default_factory=list)
-  conditioning: Any = None
   playing: bool = False
   reset_requested: bool = False
+  conditioning: Any = None
   closed: bool = False
+  # Latest client-measured playback buffer (seconds) and a counter that bumps on
+  # every report. Audio-device clocks drift from the server clock, so pacing
+  # re-anchors to what the browser actually has buffered.
+  client_buffer_s: float | None = None
+  client_buffer_seq: int = 0
+  # When playback last stopped (connections start out paused). Used to drop
+  # paused/forgotten tabs so an idle GPU instance can scale to zero.
+  paused_since: float | None = dataclasses.field(default_factory=time.monotonic)
+
+  def set_playing(self, playing: bool) -> None:
+    if playing:
+      self.paused_since = None
+    elif self.playing or self.paused_since is None:
+      self.paused_since = time.monotonic()
+    self.playing = playing
+
+  def paused_for(self) -> float:
+    if self.playing or self.paused_since is None:
+      return 0.0
+    return time.monotonic() - self.paused_since
+
+
+def apply_buffer_report(ctl: StreamControl, raw_ms: Any) -> bool:
+  """Record a client buffer report (milliseconds). Returns False if invalid."""
+  if isinstance(raw_ms, bool) or not isinstance(raw_ms, (int, float)):
+    return False
+  if not math.isfinite(raw_ms):
+    return False
+  ctl.client_buffer_s = max(0.0, min(float(raw_ms), 10_000.0)) / 1000.0
+  ctl.client_buffer_seq += 1
+  return True
+
+
+@dataclasses.dataclass
+class HttpStreamSession(StreamControl):
+  """State for an HTTP-streaming fallback session (proxies without WebSockets)."""
+
+  session_id: str = ""
+  prompts: list[WeightedPrompt] = dataclasses.field(default_factory=list)
   last_active: float = dataclasses.field(default_factory=time.monotonic)
 
 
@@ -84,28 +125,134 @@ def _tokens_match(expected: str, provided: str | None) -> bool:
   return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
 
 
+def apply_prompt_update(ctl: StreamControl, encoded: Any) -> None:
+  """Apply newly encoded prompts to a stream.
+
+  An empty prompt mix keeps the previous (active) style so playback never
+  stalls mid-stream; the UI pauses explicitly when every knob is at zero.
+  """
+  if encoded and encoded.get("active"):
+    ctl.conditioning = encoded
+  elif not (ctl.conditioning and ctl.conditioning.get("active")):
+    ctl.conditioning = encoded
+
+
+async def paced_audio_stream(
+    eng: BaseStreamingEngine,
+    cfg: ServerConfig,
+    ctl: StreamControl,
+    should_stop: Callable[[], bool],
+) -> AsyncIterator[tuple[bytes, ChunkMetrics]]:
+  """Yield PCM16 chunks, staying at most `stream_lead_ms` ahead of real time.
+
+  Generating slightly ahead of playback builds a client-side jitter buffer
+  (robust to network hiccups) while keeping prompt changes audible quickly.
+  """
+  loop = asyncio.get_running_loop()
+  chunk_s = cfg.chunk_frames * FRAME_MS / 1000.0
+  lead_s = cfg.stream_lead_ms / 1000.0
+  model_state = None
+  clock_start: float | None = None
+  sent_s = 0.0
+  applied_report = 0
+
+  while not should_stop() and not ctl.closed:
+    if ctl.reset_requested:
+      ctl.reset_requested = False
+      model_state = await loop.run_in_executor(None, eng.init_state)
+
+    cond = ctl.conditioning
+    if not ctl.playing or not cond or not cond.get("active", False):
+      clock_start = None  # Re-anchor the real-time clock when playback resumes.
+      await asyncio.sleep(0.03)
+      continue
+
+    now = loop.time()
+    if clock_start is None:
+      clock_start, sent_s = now, 0.0
+      applied_report = ctl.client_buffer_seq  # Ignore reports from before (re)start.
+    elif ctl.client_buffer_seq != applied_report and ctl.client_buffer_s is not None:
+      applied_report = ctl.client_buffer_seq
+      clock_start = now - sent_s + ctl.client_buffer_s  # => ahead_s == client buffer
+    ahead_s = sent_s - (now - clock_start)
+    if ahead_s < 0.0:
+      # Generation or network fell behind real time: re-anchor, don't burst.
+      clock_start = now - sent_s
+    elif ahead_s > lead_s:
+      await asyncio.sleep(min(ahead_s - lead_s, 0.25))
+      continue  # Re-check controls (pause / reset / new prompts) after waiting.
+
+    pcm_bytes, model_state, metrics = await loop.run_in_executor(
+        None,
+        eng.generate_chunk_pcm16,
+        model_state,
+        ctl.conditioning,
+        cfg.chunk_frames,
+    )
+    if should_stop() or ctl.closed:
+      break
+    sent_s += chunk_s
+    yield pcm_bytes, metrics
+
+
 def create_app(
     config: ServerConfig | None = None,
     engine: BaseStreamingEngine | None = None,
 ) -> FastAPI:
   """Build the FastAPI Prompt DJ application."""
   cfg = config or ServerConfig.from_env()
-  rate_limiter = RateLimiter(max_requests=240, window_seconds=60.0)
+  # Generous limits: dragging a knob streams ~5-7 prompt updates per second.
+  api_rate_limiter = RateLimiter(max_requests=1200, window_seconds=60.0)
+  ws_connect_limiter = RateLimiter(max_requests=120, window_seconds=60.0)
+  ws_message_limiter = RateLimiter(max_requests=1800, window_seconds=60.0)
   http_sessions: dict[str, HttpStreamSession] = {}
   stream_semaphore = asyncio.Semaphore(cfg.max_concurrent_streams)
 
   # TODO(security): When APP_ACCESS_TOKEN is unset, endpoints run in open
-  # single-user sandbox mode (intended for personal Colab / Cloud Run / Modal
-  # prototypes). For any shared or clinical deployment (such as UCSF CHIME),
-  # set APP_ACCESS_TOKEN via Secret Manager / Modal Secrets or enable Cloud Run
-  # IAM / Identity-Aware Proxy.
+  # single-user sandbox mode (intended for personal Cloud Run prototypes). For
+  # any shared or clinical deployment (such as UCSF CHIME), set APP_ACCESS_TOKEN
+  # via Secret Manager or enable Cloud Run IAM / Identity-Aware Proxy
+  # (ACCESS_MODE=iap in deploy/cloudrun/deploy.sh).
 
   state_holder: dict[str, BaseStreamingEngine | None] = {"engine": engine}
+  load_state: dict[str, Any] = {
+      "stage": "ready" if engine is not None else "starting",
+      "error": None,
+      "started_at": time.monotonic(),
+      "ready_at": time.monotonic() if engine is not None else None,
+  }
+  def _idle_expired(ctl: StreamControl) -> bool:
+    """Paused this long? Then hang up so an idle GPU instance can scale to zero."""
+    return cfg.idle_disconnect_s > 0 and ctl.paused_for() >= cfg.idle_disconnect_s
+
+  def _set_stage(stage: str) -> None:
+    load_state["stage"] = stage
+
+  def _load_engine_blocking() -> None:
+    try:
+      eng = create_engine(cfg, status_callback=_set_stage)
+      state_holder["engine"] = eng
+      load_state["stage"] = "ready"
+      load_state["ready_at"] = time.monotonic()
+      logger.info(
+          "MRT2 engine ready after %.1fs",
+          load_state["ready_at"] - load_state["started_at"],
+      )
+    except BaseException as exc:  # pylint: disable=broad-exception-caught
+      logger.exception("Failed to load the MRT2 engine")
+      load_state["error"] = f"{type(exc).__name__}: {exc}"
+      load_state["stage"] = "failed"
 
   @asynccontextmanager
   async def lifespan(_app: FastAPI):
+    # Load the model in the background so the HTTP port binds immediately:
+    # Cloud Run's startup probe passes right away and the UI can show warm-up
+    # progress during a scale-from-zero cold start instead of timing out.
     if state_holder["engine"] is None:
-      state_holder["engine"] = create_engine(cfg)
+      load_state["started_at"] = time.monotonic()
+      threading.Thread(
+          target=_load_engine_blocking, name="mrt2-engine-loader", daemon=True
+      ).start()
     yield
     for sess in http_sessions.values():
       sess.closed = True
@@ -144,25 +291,32 @@ def create_app(
     if not _tokens_match(cfg.access_token, token):
       raise HTTPException(status_code=401, detail="Unauthorized")
 
+  def _active_streams() -> int:
+    return cfg.max_concurrent_streams - stream_semaphore._value  # noqa: SLF001
+
+  def _load_info() -> dict[str, Any]:
+    now = time.monotonic()
+    ready_at = load_state["ready_at"]
+    return {
+        "ready": state_holder["engine"] is not None,
+        "stage": load_state["stage"],
+        "error": load_state["error"],
+        "loading_seconds": round((ready_at or now) - load_state["started_at"], 1),
+    }
+
   @app.middleware("http")
   async def security_headers_middleware(request: Request, call_next):
     if request.method.upper() not in _ALLOWED_HTTP_METHODS:
       return JSONResponse(status_code=405, content={"detail": "Method not allowed"})
 
-    if request.url.path.startswith("/api/"):
-      if not rate_limiter.allow(_client_ip(request)):
+    path = request.url.path
+    if path.startswith("/api/"):
+      if not api_rate_limiter.allow(_client_ip(request)):
         return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
 
     response: Response = await call_next(request)
 
-    if cfg.allow_iframe:
-      frame_ancestors = (
-          "'self' https://colab.research.google.com https://*.googleusercontent.com"
-      )
-    else:
-      frame_ancestors = "'self'"
-      response.headers["X-Frame-Options"] = "SAMEORIGIN"
-
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "script-src 'self'; "
@@ -171,15 +325,18 @@ def create_app(
         "img-src 'self' data:; "
         "object-src 'none'; "
         "base-uri 'self'; "
-        f"frame-ancestors {frame_ancestors}"
+        "frame-ancestors 'self'"
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = (
         "camera=(), microphone=(), geolocation=()"
     )
-    if request.url.path.startswith("/api/"):
+    if path.startswith("/api/") or path.startswith("/health"):
       response.headers["Cache-Control"] = "no-store"
+    elif path == "/" or path.startswith("/static/"):
+      # Always revalidate (ETag) so redeploys never serve a stale UI.
+      response.headers["Cache-Control"] = "no-cache"
     return response
 
   app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -188,20 +345,42 @@ def create_app(
   async def index():
     return FileResponse(STATIC_DIR / "index.html")
 
+  @app.get("/favicon.ico", include_in_schema=False)
+  async def favicon():
+    return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+  @app.get("/healthz")
+  async def healthz():
+    """Liveness: the HTTP server is up (the model may still be loading)."""
+    return {"status": "alive", **_load_info()}
+
   @app.get("/health")
   async def health():
+    """Readiness: 200 only once the model is loaded and warmed up."""
     eng = state_holder["engine"]
-    if eng is None:
-      return JSONResponse(status_code=503, content={"status": "loading"})
-    return {"status": "ok", "model_size": eng.model_size}
+    if eng is not None:
+      return {"status": "ok", "model_size": eng.model_size}
+    info = _load_info()
+    if load_state["error"]:
+      return JSONResponse(status_code=500, content={"status": "failed", **info})
+    return JSONResponse(status_code=503, content={"status": "loading", **info})
 
   @app.get("/api/status")
   async def api_status(request: Request):
     _require_auth_http(request)
-    eng = _get_engine()
-    info = eng.status_dict()
+    eng = state_holder["engine"]
+    info: dict[str, Any] = {
+        "model_size": cfg.model_size,
+        "mock_mode": cfg.mock_mode,
+        "chunk_frames": cfg.chunk_frames,
+        "chunk_ms": cfg.chunk_frames * FRAME_MS,
+        "stream_lead_ms": cfg.stream_lead_ms,
+    }
+    if eng is not None:
+      info.update(eng.status_dict())
+    info.update(_load_info())
     info["auth_required"] = cfg.access_token is not None
-    info["active_streams"] = cfg.max_concurrent_streams - stream_semaphore._value  # noqa: SLF001
+    info["active_streams"] = _active_streams()
     info["max_concurrent_streams"] = cfg.max_concurrent_streams
     return info
 
@@ -219,7 +398,7 @@ def create_app(
         return
 
     client_host = websocket.client.host if websocket.client else "unknown"
-    if not rate_limiter.allow(f"ws:{client_host}"):
+    if not ws_connect_limiter.allow(f"ws:{client_host}"):
       await websocket.close(code=1008, reason="Rate limit exceeded")
       return
 
@@ -249,7 +428,11 @@ def create_app(
 
     eng = state_holder["engine"]
     if eng is None:
-      await websocket.send_json({"type": "error", "message": "Model loading"})
+      await websocket.send_json({
+          "type": "error",
+          "message": "Model loading",
+          **_load_info(),
+      })
       await websocket.close(code=1013, reason="Model loading")
       return
 
@@ -260,71 +443,22 @@ def create_app(
       await websocket.send_json({
           "type": "error",
           "message": (
-              "GPU stream slot busy. Close another active tab or increase "
-              "MAX_CONCURRENT_STREAMS."
+              "This GPU is already streaming to another tab or listener. Close "
+              "the other session (or raise MAX_CONCURRENT_STREAMS) and retry."
           ),
       })
       await websocket.close(code=1013, reason="Stream slot busy")
       return
 
     loop = asyncio.get_running_loop()
-    state_lock = asyncio.Lock()
-    playing = False
-    reset_requested = False
-    conditioning: Any = None
-    active_prompts: list[WeightedPrompt] = []
+    ctl = StreamControl()
     stop_event = asyncio.Event()
 
-    async def send_status(extra: dict[str, Any] | None = None):
-      payload = {"type": "ready", **eng.status_dict()}
-      if extra:
-        payload.update(extra)
-      await websocket.send_json(payload)
-
     async def generator_loop():
-      nonlocal reset_requested
-      model_state = None
-      chunk_seconds = (cfg.chunk_frames * 40.0) / 1000.0
-      next_deadline = loop.time()
-
       try:
-        while not stop_event.is_set():
-          async with state_lock:
-            is_playing = playing
-            should_reset = reset_requested
-            cond = conditioning
-            if should_reset:
-              reset_requested = False
-
-          if should_reset:
-            model_state = await loop.run_in_executor(None, eng.init_state)
-            next_deadline = loop.time()
-
-          if not is_playing or not cond or not cond.get("active", False):
-            await asyncio.sleep(0.03)
-            next_deadline = loop.time()
-            continue
-
-          pcm_bytes, model_state, metrics = await loop.run_in_executor(
-              None,
-              eng.generate_chunk_pcm16,
-              model_state,
-              cond,
-              cfg.chunk_frames,
-          )
-          if stop_event.is_set():
-            break
-
-          # Pace slightly behind real-time generation so client jitter buffer
-          # doesn't grow unboundedly when GPU RTF << 1.0.
-          now = loop.time()
-          sleep_s = next_deadline - now
-          if sleep_s > 0:
-            await asyncio.sleep(min(sleep_s, chunk_seconds))
-          elif sleep_s < -chunk_seconds * 2:
-            next_deadline = now
-          next_deadline += chunk_seconds
-
+        async for pcm_bytes, metrics in paced_audio_stream(
+            eng, cfg, ctl, lambda: stop_event.is_set() or _idle_expired(ctl)
+        ):
           await websocket.send_bytes(pcm_bytes)
           await websocket.send_json({
               "type": "telemetry",
@@ -334,11 +468,21 @@ def create_app(
               "audio_ms": round(metrics.audio_ms, 1),
               "frames": metrics.frames,
           })
+        if _idle_expired(ctl) and not stop_event.is_set():
+          # Paused (or forgotten) tab: hang up so the GPU instance can idle out.
+          logger.info("Closing WebSocket paused for %.0fs", ctl.paused_for())
+          await websocket.send_json({
+              "type": "idle",
+              "idle_minutes": round(cfg.idle_disconnect_s / 60.0, 2),
+          })
+          await websocket.close(code=4000, reason="Idle")
       except asyncio.CancelledError:
         return
       except WebSocketDisconnect:
         return
       except Exception:  # pylint: disable=broad-exception-caught
+        if stop_event.is_set():
+          return
         logger.exception("Error inside streaming generation loop")
         try:
           await websocket.send_json(
@@ -350,7 +494,7 @@ def create_app(
     gen_task = asyncio.create_task(generator_loop())
 
     try:
-      await send_status()
+      await websocket.send_json({"type": "ready", **eng.status_dict()})
       while True:
         raw = await websocket.receive_text()
         if len(raw) > 16384:
@@ -358,7 +502,7 @@ def create_app(
               {"type": "error", "message": "Control message too large"}
           )
           continue
-        if not rate_limiter.allow(f"wsmsg:{client_host}"):
+        if not ws_message_limiter.allow(f"wsmsg:{client_host}"):
           await websocket.send_json(
               {"type": "error", "message": "Control rate limit exceeded"}
           )
@@ -384,34 +528,38 @@ def create_app(
             await websocket.send_json({"type": "error", "message": str(err)})
             continue
           encoded = await loop.run_in_executor(None, eng.encode_prompts, cleaned)
-          async with state_lock:
-            active_prompts = cleaned
-            conditioning = encoded
+          apply_prompt_update(ctl, encoded)
           await websocket.send_json({
               "type": "prompts_ack",
-              "active_count": len(active_prompts),
+              "active_count": len(cleaned),
           })
         elif msg_type == "play":
-          async with state_lock:
-            playing = True
+          ctl.set_playing(True)
           await websocket.send_json({"type": "state", "playing": True})
         elif msg_type == "pause":
-          async with state_lock:
-            playing = False
+          ctl.set_playing(False)
           await websocket.send_json({"type": "state", "playing": False})
         elif msg_type == "reset":
-          async with state_lock:
-            reset_requested = True
+          ctl.reset_requested = True
           await websocket.send_json({"type": "state", "reset": True})
         elif msg_type == "ping":
           await websocket.send_json({"type": "pong"})
+        elif msg_type == "buffer":
+          apply_buffer_report(ctl, msg.get("ms"))  # No ack: sent ~2x per second.
+        elif msg_type == "auth":
+          continue  # Already authenticated (or auth disabled); ignore.
         else:
           await websocket.send_json(
               {"type": "error", "message": "Unknown message type"}
           )
     except WebSocketDisconnect:
       logger.info("WebSocket client disconnected")
+    except RuntimeError:
+      # Raised by Starlette when receiving after the server closed the socket
+      # (e.g. the idle disconnect above).
+      logger.debug("WebSocket closed by server", exc_info=True)
     finally:
+      ctl.closed = True
       stop_event.set()
       gen_task.cancel()
       try:
@@ -421,7 +569,7 @@ def create_app(
       stream_semaphore.release()
 
   # ---------------------------------------------------------------------------
-  # HTTP Streaming Fallback (works inside Colab iframes if WS upgrades fail)
+  # HTTP Streaming Fallback (for proxies that strip WebSocket upgrades)
   # ---------------------------------------------------------------------------
 
   def _prune_stale_sessions() -> None:
@@ -465,19 +613,22 @@ def create_app(
       except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
       sess.prompts = cleaned
-      sess.conditioning = await loop.run_in_executor(
-          None, eng.encode_prompts, cleaned
-      )
+      encoded = await loop.run_in_executor(None, eng.encode_prompts, cleaned)
+      apply_prompt_update(sess, encoded)
       return {"ok": True, "active_count": len(cleaned)}
     if action == "play":
-      sess.playing = True
+      sess.set_playing(True)
       return {"ok": True, "playing": True}
     if action == "pause":
-      sess.playing = False
+      sess.set_playing(False)
       return {"ok": True, "playing": False}
     if action == "reset":
       sess.reset_requested = True
       return {"ok": True, "reset": True}
+    if action == "buffer":
+      if not apply_buffer_report(sess, body.get("ms")):
+        raise HTTPException(status_code=400, detail="Invalid buffer report")
+      return {"ok": True}
     if action == "close":
       sess.closed = True
       http_sessions.pop(session_id, None)
@@ -497,41 +648,22 @@ def create_app(
     except asyncio.TimeoutError as exc:
       raise HTTPException(status_code=503, detail="GPU stream slot busy") from exc
 
-    loop = asyncio.get_running_loop()
-    chunk_seconds = (cfg.chunk_frames * 40.0) / 1000.0
+    disconnected = {"value": False}
+
+    async def watch_disconnect():
+      while not disconnected["value"] and not sess.closed:
+        if await request.is_disconnected():
+          disconnected["value"] = True
+          return
+        await asyncio.sleep(0.5)
 
     async def ndjson_generator():
-      model_state = None
-      next_deadline = loop.time()
+      watcher = asyncio.create_task(watch_disconnect())
       try:
-        while not sess.closed:
-          if await request.is_disconnected():
-            break
+        async for pcm_bytes, metrics in paced_audio_stream(
+            eng, cfg, sess, lambda: disconnected["value"] or _idle_expired(sess)
+        ):
           sess.last_active = time.monotonic()
-          if sess.reset_requested:
-            sess.reset_requested = False
-            model_state = await loop.run_in_executor(None, eng.init_state)
-            next_deadline = loop.time()
-          if not sess.playing or not sess.conditioning or not sess.conditioning.get("active"):
-            await asyncio.sleep(0.05)
-            next_deadline = loop.time()
-            continue
-
-          pcm_bytes, model_state, metrics = await loop.run_in_executor(
-              None,
-              eng.generate_chunk_pcm16,
-              model_state,
-              sess.conditioning,
-              cfg.chunk_frames,
-          )
-          now = loop.time()
-          sleep_s = next_deadline - now
-          if sleep_s > 0:
-            await asyncio.sleep(min(sleep_s, chunk_seconds))
-          elif sleep_s < -chunk_seconds * 2:
-            next_deadline = now
-          next_deadline += chunk_seconds
-
           line = json.dumps({
               "pcm_b64": base64.b64encode(pcm_bytes).decode("ascii"),
               "rtf": round(metrics.rtf, 3),
@@ -540,7 +672,15 @@ def create_app(
               "audio_ms": round(metrics.audio_ms, 1),
           })
           yield (line + "\n").encode("utf-8")
+        if _idle_expired(sess) and not disconnected["value"]:
+          logger.info("Ending HTTP stream paused for %.0fs", sess.paused_for())
+          idle_line = json.dumps({
+              "event": "idle",
+              "idle_minutes": round(cfg.idle_disconnect_s / 60.0, 2),
+          })
+          yield (idle_line + "\n").encode("utf-8")
       finally:
+        watcher.cancel()
         sess.closed = True
         http_sessions.pop(session_id, None)
         stream_semaphore.release()
@@ -548,7 +688,7 @@ def create_app(
     return StreamingResponse(
         ndjson_generator(),
         media_type="application/x-ndjson",
-        headers={"X-Accel-Buffering": "no"},
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"},
     )
 
   return app
@@ -587,7 +727,15 @@ def main() -> None:
 
   cfg = dataclasses.replace(base, **overrides)
   app = create_app(cfg)
-  uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+  uvicorn.run(
+      app,
+      host=cfg.host,
+      port=cfg.port,
+      log_level="info",
+      ws_ping_interval=20.0,
+      ws_ping_timeout=60.0,
+      timeout_graceful_shutdown=5,
+  )
 
 
 if __name__ == "__main__":

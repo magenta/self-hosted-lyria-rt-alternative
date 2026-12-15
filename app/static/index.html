@@ -3,80 +3,166 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Prompt DJ — Magenta RealTime 2</title>
+  <meta name="color-scheme" content="dark">
+  <title>PromptDJ MIDI — Magenta RealTime 2</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-dot" aria-hidden="true"></span>
-        <div>
-          <h1 class="brand-title">Prompt DJ</h1>
-          <p class="brand-sub">Magenta RealTime 2 · Live Streaming Replacement for Lyria RealTime</p>
-        </div>
+  <!-- Shared gradients/filters referenced by every knob and the play button. -->
+  <svg class="svg-defs" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="knob-f2" x="8.33301" y="10.0488" width="63.333" height="64"
+              filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+        <feFlood flood-opacity="0" result="BackgroundImageFix" />
+        <feColorMatrix in="SourceAlpha" type="matrix"
+                       values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha" />
+        <feOffset dy="2" />
+        <feGaussianBlur stdDeviation="1.5" />
+        <feComposite in2="hardAlpha" operator="out" />
+        <feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0" />
+        <feBlend mode="normal" in2="BackgroundImageFix" result="shadow1" />
+        <feBlend mode="normal" in="SourceGraphic" in2="shadow1" result="shape" />
+      </filter>
+      <filter id="knob-f4" x="11.333" y="19.0488" width="57.333" height="59.334"
+              filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+        <feFlood flood-opacity="0" result="BackgroundImageFix" />
+        <feColorMatrix in="SourceAlpha" type="matrix"
+                       values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha" />
+        <feOffset dy="10" />
+        <feGaussianBlur stdDeviation="4" />
+        <feComposite in2="hardAlpha" operator="out" />
+        <feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0" />
+        <feBlend mode="normal" in2="BackgroundImageFix" result="shadow1" />
+        <feColorMatrix in="SourceAlpha" type="matrix"
+                       values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha" />
+        <feMorphology radius="5" operator="erode" in="SourceAlpha" result="shadow2" />
+        <feOffset dy="8" />
+        <feGaussianBlur stdDeviation="3" />
+        <feComposite in2="hardAlpha" operator="out" />
+        <feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0" />
+        <feBlend mode="normal" in2="shadow1" result="shadow2" />
+        <feBlend mode="normal" in="SourceGraphic" in2="shadow2" result="shape" />
+      </filter>
+      <linearGradient id="knob-f1" x1="40" y1="0" x2="40" y2="80" gradientUnits="userSpaceOnUse">
+        <stop stop-opacity="0.5" />
+        <stop offset="1" stop-color="white" stop-opacity="0.3" />
+      </linearGradient>
+      <radialGradient id="knob-f3" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse"
+                      gradientTransform="translate(40 40) rotate(90) scale(29 29)">
+        <stop offset="0.6" stop-color="white" />
+        <stop offset="1" stop-color="white" stop-opacity="0.7" />
+      </radialGradient>
+      <linearGradient id="knob-f5" x1="40" y1="19.0488" x2="40" y2="60.3822" gradientUnits="userSpaceOnUse">
+        <stop stop-color="white" />
+        <stop offset="1" stop-color="#F2F2F2" />
+      </linearGradient>
+      <linearGradient id="knob-f6" x1="40" y1="21.7148" x2="40" y2="57.7148" gradientUnits="userSpaceOnUse">
+        <stop stop-color="#EBEBEB" />
+        <stop offset="1" stop-color="white" />
+      </linearGradient>
+      <filter id="pp-shadow" x="0" y="0" width="140" height="140"
+              filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+        <feFlood flood-opacity="0" result="BackgroundImageFix" />
+        <feColorMatrix in="SourceAlpha" type="matrix"
+                       values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha" />
+        <feOffset dy="2" />
+        <feGaussianBlur stdDeviation="4" />
+        <feComposite in2="hardAlpha" operator="out" />
+        <feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0" />
+        <feBlend mode="normal" in2="BackgroundImageFix" result="effect1" />
+        <feColorMatrix in="SourceAlpha" type="matrix"
+                       values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha" />
+        <feOffset dy="16" />
+        <feGaussianBlur stdDeviation="12.5" />
+        <feComposite in2="hardAlpha" operator="out" />
+        <feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0" />
+        <feBlend mode="normal" in2="effect1" result="effect2" />
+        <feBlend mode="normal" in="SourceGraphic" in2="effect2" result="shape" />
+        <feColorMatrix in="SourceAlpha" type="matrix"
+                       values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha" />
+        <feOffset dy="3" />
+        <feGaussianBlur stdDeviation="1.5" />
+        <feComposite in2="hardAlpha" operator="arithmetic" k2="-1" k3="1" />
+        <feColorMatrix type="matrix" values="0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0.05 0" />
+        <feBlend mode="normal" in2="shape" result="effect3" />
+      </filter>
+    </defs>
+  </svg>
+
+  <!-- One prompt: weight knob + editable prompt text + MIDI CC label. -->
+  <template id="prompt-template">
+    <div class="prompt">
+      <div class="knob" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="2">
+        <div class="halo"></div>
+        <svg class="knob-static" viewBox="0 0 80 80" aria-hidden="true" focusable="false">
+          <ellipse opacity="0.4" cx="40" cy="40" rx="40" ry="40" fill="url(#knob-f1)" />
+          <g filter="url(#knob-f2)">
+            <ellipse cx="40" cy="40" rx="29" ry="29" fill="url(#knob-f3)" />
+          </g>
+          <g filter="url(#knob-f4)">
+            <circle cx="40" cy="40" r="20.6667" fill="url(#knob-f5)" />
+          </g>
+          <circle cx="40" cy="40" r="18" fill="url(#knob-f6)" />
+        </svg>
+        <svg class="knob-dynamic" viewBox="0 0 80 80" aria-hidden="true" focusable="false">
+          <g class="knob-dot"><circle cx="14" cy="0" r="2" fill="#000" /></g>
+          <path class="knob-track" fill="none" stroke="#0003" stroke-width="3" stroke-linecap="round" />
+          <path class="knob-arc" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" />
+        </svg>
       </div>
+      <span class="prompt-text" spellcheck="false" role="textbox" aria-label="Prompt text"></span>
+      <div class="prompt-cc" role="button" tabindex="-1" title="Click, then move a MIDI controller to map it">CC:0</div>
+    </div>
+  </template>
 
-      <div class="telemetry-bar" aria-live="polite">
-        <span id="conn-badge" class="pill pill-muted">Disconnected</span>
-        <span id="model-badge" class="pill pill-info">Loading...</span>
-        <span id="gpu-badge" class="pill pill-muted">GPU: --</span>
-        <span id="rtf-badge" class="pill pill-muted">RTF: --</span>
-        <span id="buf-badge" class="pill pill-muted">Buf: 0 ms</span>
-      </div>
-    </header>
+  <div id="app">
+    <div id="background"></div>
 
-    <section class="transport-panel">
-      <div class="transport-left">
-        <button id="play-btn" class="btn btn-primary" type="button">
-          <span id="play-btn-label">Play</span>
-        </button>
-        <button id="reset-btn" class="btn btn-ghost" type="button" title="Reset model musical context">
-          Reset Context
-        </button>
-        <button id="clear-btn" class="btn btn-ghost" type="button" title="Mute all prompt weights">
-          Zero All
-        </button>
-        <button id="add-pad-btn" class="btn btn-ghost" type="button">
-          + Add Prompt
-        </button>
-      </div>
+    <div id="buttons">
+      <button id="midi-btn" type="button" title="Show MIDI CC mappings">MIDI</button>
+      <select id="midi-select" class="invisible" aria-label="MIDI input device">
+        <option value="">No devices found</option>
+      </select>
+    </div>
 
-      <div class="transport-right">
-        <label class="volume-wrap" for="volume-slider">
-          <span class="volume-label">Vol</span>
-          <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="0.85">
-        </label>
-        <canvas id="visualizer" class="visualizer" width="240" height="44" aria-label="Live audio spectrum"></canvas>
-      </div>
-    </section>
+    <div id="status" class="status" title="Self-hosted Magenta RealTime 2">
+      <span id="status-dot" class="status-dot"></span>
+      <span id="status-text">Connecting…</span>
+    </div>
 
-    <div id="status-banner" class="banner banner-hidden" role="status"></div>
+    <div id="grid" aria-label="Prompt DJ knobs"></div>
 
-    <main>
-      <div id="pad-grid" class="pad-grid" aria-label="Prompt DJ interactive pads"></div>
-    </main>
-
-    <footer class="footer">
-      <span>Drag any dial vertically (or scroll / use slider) to blend musical styles in real time.</span>
-      <span id="perf-detail" class="footer-mono">48 kHz Stereo · 40 ms frames</span>
-    </footer>
-  </div>
-
-  <!-- Optional in-memory access token modal (only shown if server requires auth) -->
-  <div id="auth-modal" class="modal modal-hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
-    <div class="modal-card">
-      <h2 id="auth-title">Access Token Required</h2>
-      <p>This Prompt DJ instance is protected by an access token. It is kept only in memory for this tab.</p>
-      <form id="auth-form">
-        <input id="auth-input" type="password" placeholder="Enter access token" autocomplete="off" required>
-        <div class="modal-actions">
-          <button type="submit" class="btn btn-primary">Connect</button>
-        </div>
-      </form>
+    <div id="play-pause" class="play-pause">
+      <svg width="140" height="140" viewBox="0 -10 140 150" fill="none" aria-hidden="true" focusable="false">
+        <rect x="22" y="6" width="96" height="96" rx="48" fill="black" fill-opacity="0.05" />
+        <rect x="23.5" y="7.5" width="93" height="93" rx="46.5" stroke="black" stroke-opacity="0.3" stroke-width="3" />
+        <g filter="url(#pp-shadow)">
+          <rect x="25" y="9" width="90" height="90" rx="45" fill="white" fill-opacity="0.05" shape-rendering="crispEdges" />
+        </g>
+        <path id="icon-play" d="M60 71.5V36.5L87.5 54L60 71.5Z" fill="#FEFEFE" />
+        <path id="icon-pause" class="hidden" d="M75.0037 69V39H83.7537V69H75.0037ZM56.2537 69V39H65.0037V69H56.2537Z" fill="#FEFEFE" />
+        <path id="icon-loading" class="loader hidden" shape-rendering="crispEdges"
+              d="M70,74.2L70,74.2c-10.7,0-19.5-8.7-19.5-19.5l0,0c0-10.7,8.7-19.5,19.5-19.5l0,0c10.7,0,19.5,8.7,19.5,19.5l0,0" />
+      </svg>
+      <button id="play-btn" class="hitbox" type="button" aria-label="Play"></button>
     </div>
   </div>
 
-  <script src="/static/app.js" defer></script>
+  <div id="toast" class="toast" role="status" aria-live="polite">
+    <div id="toast-message" class="message"></div>
+    <button id="toast-close" type="button" aria-label="Dismiss">✕</button>
+  </div>
+
+  <!-- Optional in-memory access token prompt (only if APP_ACCESS_TOKEN is set). -->
+  <div id="auth-modal" class="modal modal-hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <form id="auth-form" class="modal-card">
+      <h2 id="auth-title">Access token required</h2>
+      <p>This Prompt DJ server is protected. The token is kept in memory for this tab only.</p>
+      <input id="auth-input" type="password" placeholder="Access token" autocomplete="off" required>
+      <button type="submit">Connect</button>
+    </form>
+  </div>
 </body>
 </html>

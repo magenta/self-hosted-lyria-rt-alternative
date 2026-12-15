@@ -1,7 +1,7 @@
 [project]
 name = "lyria-rt-migration"
 version = "0.1.0"
-description = "One-click Prompt DJ live music streaming powered by Magenta RealTime 2 (MRT2) for Modal, Google Cloud Run, and Google Colab."
+description = "One-click Prompt DJ live music streaming powered by Magenta RealTime 2 (MRT2) on Google Cloud Run."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }

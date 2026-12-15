@@ -1,9 +1,9 @@
 {
-  "name": "magenta-rt2-prompt-dj",
-  "description": "One-click Prompt DJ live music streaming powered by Magenta RealTime 2 (MRT2) on Google Cloud Run with NVIDIA L4 GPUs.",
+  "name": "mrt2-prompt-dj",
+  "description": "Prompt DJ live music streaming powered by Magenta RealTime 2 (MRT2) on Google Cloud Run with an NVIDIA L4 GPU (scale-to-zero).",
   "env": {
     "MRT_MODEL_SIZE": {
-      "description": "MRT2 model variant: mrt2_small (230M, fastest) or mrt2_base (2.4B, highest quality)",
+      "description": "MRT2 model variant baked into the image: mrt2_small (230M, recommended)",
       "value": "mrt2_small",
       "required": true
     },
@@ -13,16 +13,29 @@
       "required": false
     },
     "APP_ACCESS_TOKEN": {
-      "description": "Optional shared bearer token to protect the web UI and WebSocket API (recommended for shared deployments)",
+      "description": "Optional shared access token required by the web UI and API (recommended for public URLs)",
       "value": "",
+      "required": false
+    },
+    "MRT_IDLE_DISCONNECT_MIN": {
+      "description": "Disconnect paused browser tabs after this many minutes so the GPU can scale to zero",
+      "value": "5",
       "required": false
     }
   },
   "options": {
     "allow-unauthenticated": true,
-    "memory": "24Gi",
+    "memory": "16Gi",
     "cpu": "4",
+    "port": 8080,
     "concurrency": 16,
-    "timeout": 3600
+    "max-instances": 1
+  },
+  "hooks": {
+    "postcreate": {
+      "commands": [
+        "bash ./deploy/cloudrun/attach_gpu.sh"
+      ]
+    }
   }
 }

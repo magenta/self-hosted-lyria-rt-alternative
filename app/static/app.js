@@ -1,163 +1,449 @@
 /**
- * Prompt DJ frontend for Magenta RealTime 2 (MRT2).
+ * PromptDJ MIDI frontend for self-hosted Magenta RealTime 2 (MRT2).
+ *
+ * Recreates the look and behavior of Google's Lyria RealTime "PromptDJ MIDI"
+ * AI Studio app: a 4x4 grid of weighted prompt knobs with glowing halos that
+ * pulse with the music, a color-blended background, MIDI CC mapping, and one
+ * play/pause button. Audio streams from the MRT2 server as 48 kHz stereo PCM16
+ * over a binary WebSocket (with an automatic HTTP streaming fallback).
  *
  * Security notes:
- * - Zero innerHTML / outerHTML / document.write usage; all DOM elements and
- *   SVG rotary dials are constructed via createElement / createElementNS.
- * - Optional access token is kept strictly in memory (never localStorage).
+ * - No innerHTML / outerHTML / document.write: markup is cloned from static
+ *   <template> elements or created with createElement.
+ * - The optional access token is kept strictly in memory (never localStorage).
  */
 (() => {
   'use strict';
 
-  const SVG_NS = 'http://www.w3.org/2000/svg';
-  const MAX_PADS = 12;
+  const MAX_WEIGHT = 2;
+  const PROMPT_SEND_THROTTLE_MS = 200;
+  const MAX_PROMPT_CHARS = 120;
+  // `?transport=http` forces chunked HTTP streaming (for proxies that break WebSockets).
+  const FORCE_HTTP = new URLSearchParams(window.location.search).get('transport') === 'http';
 
-  const PALETTE = [
-    { color: '#ff5ea8', glow: 'rgba(255, 94, 168, 0.48)' },
-    { color: '#5b8cff', glow: 'rgba(91, 140, 255, 0.50)' },
-    { color: '#2dd4bf', glow: 'rgba(45, 212, 191, 0.48)' },
-    { color: '#f59e0b', glow: 'rgba(245, 158, 11, 0.46)' },
-    { color: '#a78bfa', glow: 'rgba(167, 139, 250, 0.48)' },
-    { color: '#38bdf8', glow: 'rgba(56, 189, 248, 0.48)' },
-    { color: '#fb7185', glow: 'rgba(251, 113, 133, 0.48)' },
-    { color: '#34d399', glow: 'rgba(52, 211, 153, 0.48)' },
+  // Same 16 prompts and colors as the original PromptDJ MIDI.
+  const DEFAULT_PROMPTS = [
+    { color: '#9900ff', text: 'Bossa Nova' },
+    { color: '#5200ff', text: 'Chillwave' },
+    { color: '#ff25f6', text: 'Drum and Bass' },
+    { color: '#2af6de', text: 'Post Punk' },
+    { color: '#ffdd28', text: 'Shoegaze' },
+    { color: '#2af6de', text: 'Funk' },
+    { color: '#9900ff', text: 'Chiptune' },
+    { color: '#3dffab', text: 'Lush Strings' },
+    { color: '#d8ff3e', text: 'Sparkling Arpeggios' },
+    { color: '#d9b2ff', text: 'Staccato Rhythms' },
+    { color: '#3dffab', text: 'Punchy Kick' },
+    { color: '#ffdd28', text: 'Dubstep' },
+    { color: '#ff25f6', text: 'K Pop' },
+    { color: '#d8ff3e', text: 'Neo Soul' },
+    { color: '#5200ff', text: 'Trip Hop' },
+    { color: '#d9b2ff', text: 'Thrash' },
   ];
 
-  const DEFAULT_PADS = [
-    { text: 'Bossa Nova acoustic guitar', weight: 1.0 },
-    { text: 'Chillwave warm analog synths', weight: 0.6 },
-    { text: 'Minimal techno deep bass', weight: 0.0 },
-    { text: 'Lush ambient strings', weight: 0.0 },
-    { text: 'Funky slap bass and drums', weight: 0.0 },
-    { text: 'Lo-fi hip hop dusty Rhodes', weight: 0.0 },
-    { text: 'Uplifting jazz piano trio', weight: 0.0 },
-    { text: 'Dreamy shoegaze electric guitar', weight: 0.0 },
-  ];
+  // ---------------------------------------------------------------------------
+  // State
+  // ---------------------------------------------------------------------------
 
-  let nextPadId = 1;
-  const pads = DEFAULT_PADS.map((p, idx) => ({
-    id: nextPadId++,
-    text: p.text,
-    weight: p.weight,
-    palette: PALETTE[idx % PALETTE.length],
-  }));
+  /** @type {{id: string, text: string, color: string, weight: number, cc: number}[]} */
+  const prompts = buildInitialPrompts();
+  const views = new Map(); // prompt id -> view
 
-  // Runtime state
+  let playbackState = 'stopped'; // 'stopped' | 'loading' | 'playing' | 'paused'
+  let serverInfo = null;
+  let serverReady = false;
+  let statusPollTimer = null;
+  let loadingToastActive = false;
+  // True after the server hung up on a long-paused session so the GPU can
+  // scale to zero. We stay disconnected until the user presses play again.
+  let sleeping = false;
+  let accessToken = null; // Strictly in-memory.
+
+  // Audio graph
   let audioCtx = null;
   let workletNode = null;
-  let gainNode = null;
-  let analyserNode = null;
-  let playing = false;
-  let sampleRate = 48000;
+  let analyser = null;
+  let freqData = null;
+  let audioLevel = 0;
+  let bufferedMs = 0;
+  let bufferReportsEnabled = false;
+  let lastBufferReport = 0;
+  let lastRtf = null;
 
+  // Transport
   let transportMode = 'disconnected'; // 'ws' | 'http' | 'disconnected'
   let ws = null;
   let httpSessionId = null;
+  let httpConnecting = false;
   let httpAbortCtrl = null;
   let reconnectTimer = null;
-  let promptDebounceTimer = null;
-  let accessToken = null; // Strictly in-memory
+  let lastPromptSend = 0;
+  let promptSendTimer = null;
 
-  // DOM references
-  const padGrid = document.getElementById('pad-grid');
-  const playBtn = document.getElementById('play-btn');
-  const playBtnLabel = document.getElementById('play-btn-label');
-  const resetBtn = document.getElementById('reset-btn');
-  const clearBtn = document.getElementById('clear-btn');
-  const addPadBtn = document.getElementById('add-pad-btn');
-  const volumeSlider = document.getElementById('volume-slider');
-  const visualizerCanvas = document.getElementById('visualizer');
-  const statusBanner = document.getElementById('status-banner');
-  const connBadge = document.getElementById('conn-badge');
-  const modelBadge = document.getElementById('model-badge');
-  const gpuBadge = document.getElementById('gpu-badge');
-  const rtfBadge = document.getElementById('rtf-badge');
-  const bufBadge = document.getElementById('buf-badge');
-  const perfDetail = document.getElementById('perf-detail');
-  const authModal = document.getElementById('auth-modal');
-  const authForm = document.getElementById('auth-form');
-  const authInput = document.getElementById('auth-input');
+  // MIDI
+  let midiAccess = null;
+  let activeMidiInputId = null;
+  let showMidi = false;
+  let learnPromptId = null;
 
-  function setBanner(message, isError = false) {
-    if (!message) {
-      statusBanner.className = 'banner banner-hidden';
-      statusBanner.textContent = '';
-      return;
-    }
-    statusBanner.className = isError ? 'banner banner-error' : 'banner';
-    statusBanner.textContent = message;
+  // DOM
+  const $ = (id) => document.getElementById(id);
+  const appEl = $('app');
+  const backgroundEl = $('background');
+  const gridEl = $('grid');
+  const promptTemplate = $('prompt-template');
+  const playBtn = $('play-btn');
+  const iconPlay = $('icon-play');
+  const iconPause = $('icon-pause');
+  const iconLoading = $('icon-loading');
+  const toastEl = $('toast');
+  const toastMsgEl = $('toast-message');
+  const toastCloseBtn = $('toast-close');
+  const statusDot = $('status-dot');
+  const statusText = $('status-text');
+  const statusEl = $('status');
+  const midiBtn = $('midi-btn');
+  const midiSelect = $('midi-select');
+  const authModal = $('auth-modal');
+  const authForm = $('auth-form');
+  const authInput = $('auth-input');
+
+  function buildInitialPrompts() {
+    // Like the original: three random prompts start at weight 1.
+    const order = DEFAULT_PROMPTS.map((_, i) => i).sort(() => Math.random() - 0.5);
+    const startOn = new Set(order.slice(0, 3));
+    return DEFAULT_PROMPTS.map((p, i) => ({
+      id: `prompt-${i}`,
+      text: p.text,
+      color: p.color,
+      weight: startOn.has(i) ? 1 : 0,
+      cc: i,
+    }));
   }
 
-  function setPill(el, text, tone) {
-    el.textContent = text;
-    el.className = `pill pill-${tone}`;
-  }
-
-  function authHeaders() {
-    const h = { 'Content-Type': 'application/json' };
-    if (accessToken) {
-      h['Authorization'] = `Bearer ${accessToken}`;
-    }
-    return h;
-  }
-
-  function updateServerMetadata(info) {
-    if (!info) return;
-    if (info.sample_rate) sampleRate = info.sample_rate;
-    const sizeLabel = info.model_size === 'mrt2_base'
-      ? 'MRT2 Base (2.4B)'
-      : 'MRT2 Small (230M)';
-    setPill(modelBadge, info.mock_mode ? `${sizeLabel} [Mock]` : sizeLabel, 'info');
-    if (info.device) {
-      setPill(gpuBadge, info.device, 'muted');
-    }
-    if (typeof info.warmup_rtf === 'number') {
-      updateRtfDisplay(info.warmup_rtf, info.warmup_ms_per_frame);
-    }
-    if (info.chunk_ms) {
-      perfDetail.textContent =
-        `${sampleRate / 1000} kHz Stereo · ${info.chunk_frames}×40ms (${info.chunk_ms} ms chunks)`;
-    }
-  }
-
-  function updateRtfDisplay(rtf, msPerFrame) {
-    const tone = rtf < 0.85 ? 'ok' : (rtf <= 1.0 ? 'warn' : 'err');
-    const msPart = typeof msPerFrame === 'number' ? ` (${msPerFrame.toFixed(1)} ms/f)` : '';
-    setPill(rtfBadge, `RTF: ${rtf.toFixed(2)}×${msPart}`, tone);
+  function activePrompts() {
+    return prompts
+      .filter((p) => p.text.trim().length > 0 && p.weight > 0.001)
+      .map((p) => ({ text: p.text.trim(), weight: Number(p.weight.toFixed(3)) }));
   }
 
   // ---------------------------------------------------------------------------
-  // Audio Engine (Web Audio API + Lock-Free AudioWorklet)
+  // Toast
+  // ---------------------------------------------------------------------------
+
+  let toastTimer = null;
+
+  function showToast(message, { sticky = false } = {}) {
+    toastMsgEl.textContent = message;
+    toastEl.classList.add('showing');
+    clearTimeout(toastTimer);
+    if (!sticky) toastTimer = setTimeout(hideToast, 6000);
+  }
+
+  function hideToast() {
+    clearTimeout(toastTimer);
+    loadingToastActive = false;
+    toastEl.classList.remove('showing');
+  }
+
+  toastCloseBtn.addEventListener('click', hideToast);
+
+  // ---------------------------------------------------------------------------
+  // Status chip (top-right): model, GPU, real-time factor, buffer.
+  // ---------------------------------------------------------------------------
+
+  function modelLabel(info) {
+    if (!info) return 'MRT2';
+    const size = info.model_size === 'mrt2_base' ? 'MRT2 Base' : 'MRT2 Small';
+    return info.mock_mode ? `${size} (mock)` : size;
+  }
+
+  function renderStatus() {
+    let tone = 'warn';
+    let text;
+    if (!serverInfo) {
+      tone = 'err';
+      text = 'Server unreachable — retrying…';
+    } else if (serverInfo.error) {
+      tone = 'err';
+      text = `${modelLabel(serverInfo)} · failed to load`;
+    } else if (!serverReady) {
+      text = `${modelLabel(serverInfo)} · warming up GPU (${Math.round(serverInfo.loading_seconds || 0)}s)`;
+    } else if (sleeping) {
+      text = `${modelLabel(serverInfo)} · idle, GPU released (press play)`;
+    } else {
+      const parts = [modelLabel(serverInfo)];
+      if (serverInfo.device) parts.push(serverInfo.device);
+      if (transportMode === 'disconnected') {
+        parts.push('connecting…');
+      } else {
+        tone = 'ok';
+        if (typeof lastRtf === 'number') parts.push(`RTF ${lastRtf.toFixed(2)}×`);
+        if (playbackState === 'playing' || playbackState === 'loading') {
+          parts.push(`buffer ${bufferedMs} ms`);
+        }
+        if (transportMode === 'http') parts.push('HTTP');
+      }
+      text = parts.join(' · ');
+    }
+    statusDot.className = `status-dot ${tone}`;
+    statusText.textContent = text;
+    if (serverInfo) {
+      statusEl.title = [
+        `Model: ${serverInfo.model_size}`,
+        `Device: ${serverInfo.device || '—'} (${serverInfo.compute_dtype || '—'})`,
+        `Warm-up RTF: ${serverInfo.warmup_rtf ?? '—'}`,
+        `Transport: ${transportMode}`,
+        'RTF < 1.0 means faster than real time.',
+      ].join('\n');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Background: one radial gradient per prompt, positioned by grid location.
+  // ---------------------------------------------------------------------------
+
+  let backgroundQueued = false;
+
+  function scheduleBackground() {
+    if (backgroundQueued) return;
+    backgroundQueued = true;
+    requestAnimationFrame(() => {
+      backgroundQueued = false;
+      const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
+      const MAX_BG_WEIGHT = 0.5;
+      const MAX_ALPHA = 0.6;
+      const layers = prompts.map((p, i) => {
+        const alphaPct = clamp01(p.weight / MAX_BG_WEIGHT) * MAX_ALPHA;
+        const alpha = Math.round(alphaPct * 0xff).toString(16).padStart(2, '0');
+        const stop = p.weight / 2;
+        const x = (i % 4) / 3;
+        const y = Math.floor(i / 4) / 3;
+        return `radial-gradient(circle at ${x * 100}% ${y * 100}%, ${p.color}${alpha} 0px, ${p.color}00 ${stop * 100}%)`;
+      });
+      backgroundEl.style.backgroundImage = layers.join(', ');
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Weight knobs
+  // ---------------------------------------------------------------------------
+
+  const ROT_RANGE = Math.PI * 2 * 0.75;
+  const MIN_ROT = -ROT_RANGE / 2 - Math.PI / 2;
+  const MAX_ROT = ROT_RANGE / 2 - Math.PI / 2;
+  const MIN_HALO_SCALE = 1;
+  const MAX_HALO_SCALE = 2;
+  const HALO_LEVEL_MODIFIER = 1;
+
+  function describeArc(cx, cy, startAngle, endAngle, radius) {
+    const sx = cx + radius * Math.cos(startAngle);
+    const sy = cy + radius * Math.sin(startAngle);
+    const ex = cx + radius * Math.cos(endAngle);
+    const ey = cy + radius * Math.sin(endAngle);
+    const largeArc = endAngle - startAngle <= Math.PI ? '0' : '1';
+    return `M ${sx} ${sy}A ${radius} ${radius} 0 ${largeArc} 1 ${ex} ${ey}`;
+  }
+
+  function renderHalo(view) {
+    const w = view.prompt.weight;
+    if (w <= 0) {
+      view.halo.style.display = 'none';
+      return;
+    }
+    let scale = (w / 2) * (MAX_HALO_SCALE - MIN_HALO_SCALE) + MIN_HALO_SCALE;
+    scale += audioLevel * HALO_LEVEL_MODIFIER;
+    view.halo.style.display = 'block';
+    view.halo.style.background = view.prompt.color;
+    view.halo.style.transform = `scale(${scale.toFixed(3)})`;
+  }
+
+  function renderKnob(view) {
+    const w = view.prompt.weight;
+    const rot = MIN_ROT + (w / 2) * (MAX_ROT - MIN_ROT);
+    view.dot.setAttribute('transform', `translate(40 40) rotate(${((rot * 180) / Math.PI).toFixed(2)})`);
+    view.arc.setAttribute('d', describeArc(40, 40, MIN_ROT, rot, 34.5));
+    view.knob.setAttribute('aria-valuenow', w.toFixed(2));
+    view.knob.setAttribute('aria-valuetext', `${view.prompt.text}: ${w.toFixed(2)}`);
+    renderHalo(view);
+  }
+
+  function setWeight(prompt, weight) {
+    const w = Math.max(0, Math.min(MAX_WEIGHT, weight));
+    if (Math.abs(w - prompt.weight) < 1e-6) return;
+    prompt.weight = w;
+    const view = views.get(prompt.id);
+    if (view) renderKnob(view);
+    scheduleBackground();
+    schedulePromptSend();
+  }
+
+  function setEditable(el) {
+    try {
+      el.contentEditable = 'plaintext-only';
+    } catch (_e) {
+      el.contentEditable = 'true'; // Firefox < 136
+    }
+  }
+
+  function createPromptView(prompt) {
+    const root = promptTemplate.content.firstElementChild.cloneNode(true);
+    const view = {
+      prompt,
+      root,
+      knob: root.querySelector('.knob'),
+      halo: root.querySelector('.halo'),
+      dot: root.querySelector('.knob-dot'),
+      arc: root.querySelector('.knob-arc'),
+      dynSvg: root.querySelector('.knob-dynamic'),
+      text: root.querySelector('.prompt-text'),
+      cc: root.querySelector('.prompt-cc'),
+      lastValidText: prompt.text,
+    };
+    root.querySelector('.knob-track').setAttribute('d', describeArc(40, 40, MIN_ROT, MAX_ROT, 34.5));
+    view.text.textContent = prompt.text;
+    view.cc.textContent = `CC:${prompt.cc}`;
+    setEditable(view.text);
+
+    // Vertical drag adjusts weight (same sensitivity as the original).
+    let dragStartY = 0;
+    let dragStartWeight = 0;
+    const onMove = (e) => {
+      setWeight(prompt, dragStartWeight + (dragStartY - e.clientY) * 0.01);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      document.body.classList.remove('dragging');
+    };
+    view.dynSvg.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      view.knob.focus({ preventScroll: true });
+      dragStartY = e.clientY;
+      dragStartWeight = prompt.weight;
+      document.body.classList.add('dragging');
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    view.dynSvg.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      setWeight(prompt, prompt.weight + e.deltaY * -0.0025);
+    }, { passive: false });
+    view.knob.addEventListener('dblclick', () => {
+      setWeight(prompt, prompt.weight > 0 ? 0 : 1);
+    });
+    view.knob.addEventListener('keydown', (e) => {
+      const step = e.shiftKey ? 0.25 : 0.05;
+      if (e.key === 'ArrowUp' || e.key === 'ArrowRight') setWeight(prompt, prompt.weight + step);
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') setWeight(prompt, prompt.weight - step);
+      else if (e.key === 'Home' || e.key === '0') setWeight(prompt, 0);
+      else if (e.key === 'End') setWeight(prompt, MAX_WEIGHT);
+      else return;
+      e.preventDefault();
+    });
+
+    // Editable prompt text (Enter commits, Escape reverts).
+    view.text.addEventListener('focus', () => {
+      const sel = window.getSelection();
+      if (!sel) return;
+      const range = document.createRange();
+      range.selectNodeContents(view.text);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    });
+    view.text.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        view.text.blur();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        view.text.textContent = view.lastValidText;
+        view.text.blur();
+      }
+    });
+    view.text.addEventListener('paste', (e) => {
+      e.preventDefault();
+      const pasted = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
+      document.execCommand('insertText', false, pasted.replace(/\s+/g, ' '));
+    });
+    view.text.addEventListener('blur', () => {
+      const newText = (view.text.textContent || '').replace(/\s+/g, ' ').trim().slice(0, MAX_PROMPT_CHARS);
+      if (!newText) {
+        view.text.textContent = view.lastValidText;
+      } else {
+        view.text.textContent = newText;
+        if (newText !== prompt.text) {
+          prompt.text = newText;
+          view.lastValidText = newText;
+          renderKnob(view);
+          schedulePromptSend();
+        }
+      }
+      view.text.scrollLeft = 0;
+    });
+
+    // MIDI learn: click the CC label, then move a controller.
+    view.cc.addEventListener('click', () => {
+      learnPromptId = learnPromptId === prompt.id ? null : prompt.id;
+      renderLearnMode();
+    });
+
+    renderKnob(view);
+    return view;
+  }
+
+  function renderPrompts() {
+    gridEl.replaceChildren();
+    views.clear();
+    for (const prompt of prompts) {
+      const view = createPromptView(prompt);
+      views.set(prompt.id, view);
+      gridEl.appendChild(view.root);
+    }
+    scheduleBackground();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Audio engine (Web Audio API + AudioWorklet ring buffer)
   // ---------------------------------------------------------------------------
 
   async function ensureAudioReady() {
-    if (!audioCtx) {
-      audioCtx = new AudioContext({
-        sampleRate,
-        latencyHint: 'interactive',
-      });
-      await audioCtx.audioWorklet.addModule('/static/audio-worklet.js');
+    if (!audioCtx || !workletNode) {
+      const rate = (serverInfo && serverInfo.sample_rate) || 48000;
+      const ctx = new AudioContext({ sampleRate: rate, latencyHint: 'interactive' });
+      try {
+        await ctx.audioWorklet.addModule('/static/audio-worklet.js');
+      } catch (err) {
+        ctx.close().catch(() => {});
+        throw err;
+      }
+      audioCtx = ctx;
       workletNode = new AudioWorkletNode(audioCtx, 'pcm-stream-processor', {
         numberOfInputs: 0,
         numberOfOutputs: 1,
         outputChannelCount: [2],
-        processorOptions: { sampleRate },
+        processorOptions: { sampleRate: rate, prebufferSec: 0.3 },
       });
-      gainNode = audioCtx.createGain();
-      gainNode.gain.value = parseFloat(volumeSlider.value);
-
-      analyserNode = audioCtx.createAnalyser();
-      analyserNode.fftSize = 256;
-
-      workletNode.connect(gainNode);
-      gainNode.connect(analyserNode);
-      analyserNode.connect(audioCtx.destination);
+      analyser = audioCtx.createAnalyser();
+      analyser.smoothingTimeConstant = 0;
+      freqData = new Uint8Array(analyser.frequencyBinCount);
+      workletNode.connect(analyser);
+      analyser.connect(audioCtx.destination);
 
       workletNode.port.onmessage = (event) => {
         const msg = event.data;
-        if (msg && msg.type === 'stats') {
-          const tone = msg.bufferedMs >= 160 ? 'ok' : (playing ? 'warn' : 'muted');
-          setPill(bufBadge, `Buf: ${msg.bufferedMs} ms`, tone);
+        if (!msg) return;
+        if (msg.type === 'stats') {
+          bufferedMs = msg.bufferedMs;
+          renderStatus();
+          maybeReportBuffer();
+        } else if (msg.type === 'started') {
+          bufferReportsEnabled = true;
+          if (playbackState === 'loading') setPlaybackState('playing');
+        } else if (msg.type === 'underrun') {
+          if (playbackState === 'playing') setPlaybackState('loading');
         }
       };
     }
@@ -166,67 +452,214 @@
     }
   }
 
-  function pushPcmBuffer(arrayBuffer) {
+  function pushPcm(arrayBuffer) {
     if (!workletNode) return;
     workletNode.port.postMessage({ type: 'pcm16', buffer: arrayBuffer }, [arrayBuffer]);
   }
 
-  // ---------------------------------------------------------------------------
-  // Transport Layer: Primary Binary WebSocket + Automatic HTTP Fallback
-  // ---------------------------------------------------------------------------
-
-  function activePromptPayload() {
-    return pads
-      .filter((p) => p.text.trim().length > 0 && p.weight > 0.005)
-      .map((p) => ({ text: p.text.trim(), weight: Number(p.weight.toFixed(2)) }));
+  /**
+   * Tell the server how much audio is actually buffered. Sound-card clocks
+   * drift relative to the server clock; this keeps the jitter buffer centered
+   * over long sessions instead of slowly draining or overflowing.
+   */
+  function maybeReportBuffer() {
+    if (!bufferReportsEnabled) return;
+    if (playbackState !== 'playing' && playbackState !== 'loading') return;
+    const now = performance.now();
+    if (now - lastBufferReport < (transportMode === 'http' ? 1000 : 500)) return;
+    lastBufferReport = now;
+    sendControl({ type: 'buffer', ms: bufferedMs });
   }
 
-  async function sendControl(msg) {
+  function animate() {
+    requestAnimationFrame(animate);
+    let level = 0;
+    if (analyser && playbackState === 'playing') {
+      analyser.getByteFrequencyData(freqData);
+      let sum = 0;
+      for (let i = 0; i < freqData.length; i++) sum += freqData[i];
+      level = sum / freqData.length / 0xff;
+    }
+    if (Math.abs(level - audioLevel) > 0.002) {
+      audioLevel = level;
+      for (const view of views.values()) {
+        if (view.prompt.weight > 0) renderHalo(view);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Playback state & transport controls
+  // ---------------------------------------------------------------------------
+
+  function setPlaybackState(state) {
+    playbackState = state;
+    iconPlay.classList.toggle('hidden', state === 'playing' || state === 'loading');
+    iconPause.classList.toggle('hidden', state !== 'playing');
+    iconLoading.classList.toggle('hidden', state !== 'loading');
+    playBtn.setAttribute('aria-label', state === 'playing' || state === 'loading' ? 'Pause' : 'Play');
+    renderStatus();
+  }
+
+  async function play() {
+    if (activePrompts().length === 0) {
+      showToast('There needs to be one active prompt to play.');
+      setPlaybackState('paused');
+      return;
+    }
+    try {
+      await ensureAudioReady();
+    } catch (err) {
+      showToast(`Could not start audio in this browser: ${err && err.message ? err.message : err}`);
+      setPlaybackState('stopped');
+      return;
+    }
+    setPlaybackState('loading');
+    bufferReportsEnabled = false; // Re-enabled once the worklet starts playing.
+    workletNode.port.postMessage({ type: 'play' });
+    if (sleeping) {
+      // Reconnect after an idle hang-up; the GPU may need a cold start.
+      sleeping = false;
+      serverReady = false;
+      hideToast();
+      pollStatus();
+    }
+    if (!serverReady) {
+      showToast(
+        'Warming up Magenta RealTime 2 on the GPU — playback starts automatically when it is ready.',
+        { sticky: true },
+      );
+      loadingToastActive = true;
+      return;
+    }
+    sendPromptsNow();
+    sendControl({ type: 'play' });
+  }
+
+  function pause() {
+    setPlaybackState('paused');
+    bufferReportsEnabled = false;
+    if (workletNode) workletNode.port.postMessage({ type: 'pause' });
+    sendControl({ type: 'pause' });
+  }
+
+  async function playPause() {
+    if (playbackState === 'playing' || playbackState === 'loading') {
+      pause();
+    } else {
+      await play();
+    }
+  }
+
+  playBtn.addEventListener('click', () => { playPause(); });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || e.repeat) return;
+    const target = e.target;
+    // Let focused buttons/inputs handle Space natively (avoids a double toggle).
+    if (target && (target.isContentEditable || ['INPUT', 'SELECT', 'BUTTON', 'TEXTAREA'].includes(target.tagName))) return;
+    e.preventDefault();
+    playPause();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Network transport: binary WebSocket + automatic HTTP streaming fallback
+  // ---------------------------------------------------------------------------
+
+  function authHeaders() {
+    const h = { 'Content-Type': 'application/json' };
+    if (accessToken) h.Authorization = `Bearer ${accessToken}`;
+    return h;
+  }
+
+  function sendControl(msg) {
     if (transportMode === 'ws' && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
       return;
     }
     if (transportMode === 'http' && httpSessionId) {
-      try {
-        await fetch(`/api/session/${encodeURIComponent(httpSessionId)}/control`, {
-          method: 'POST',
-          headers: authHeaders(),
-          body: JSON.stringify(msg),
-        });
-      } catch (_err) {
-        setBanner('Control update failed — retrying connection...', true);
-      }
+      fetch(`/api/session/${encodeURIComponent(httpSessionId)}/control`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify(msg),
+      }).catch(() => {});
     }
   }
 
-  function schedulePromptSync() {
-    if (promptDebounceTimer) clearTimeout(promptDebounceTimer);
-    promptDebounceTimer = setTimeout(() => {
-      sendControl({ type: 'prompts', prompts: activePromptPayload() });
-    }, 60);
+  function sendPromptsNow() {
+    clearTimeout(promptSendTimer);
+    promptSendTimer = null;
+    lastPromptSend = performance.now();
+    const active = activePrompts();
+    if (active.length === 0 && (playbackState === 'playing' || playbackState === 'loading')) {
+      // Same behavior as the Lyria RealTime app.
+      showToast('There needs to be one active prompt to play.');
+      pause();
+      return;
+    }
+    sendControl({ type: 'prompts', prompts: active });
+  }
+
+  /** Throttle prompt updates while a knob is being dragged. */
+  function schedulePromptSend() {
+    const elapsed = performance.now() - lastPromptSend;
+    if (elapsed >= PROMPT_SEND_THROTTLE_MS) {
+      sendPromptsNow();
+    } else if (!promptSendTimer) {
+      promptSendTimer = setTimeout(sendPromptsNow, PROMPT_SEND_THROTTLE_MS - elapsed);
+    }
+  }
+
+  function onConnected() {
+    renderStatus();
+    sendPromptsNow();
+    if (playbackState === 'playing' || playbackState === 'loading') {
+      sendControl({ type: 'play' });
+    }
+  }
+
+  function scheduleReconnect(delayMs) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      pollStatus();
+    }, delayMs);
+  }
+
+  /** The server hung up on a long-paused session: stay offline until play. */
+  function enterSleep(idleMinutes) {
+    sleeping = true;
+    transportMode = 'disconnected';
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    clearTimeout(statusPollTimer);
+    statusPollTimer = null;
+    if (playbackState === 'playing' || playbackState === 'loading') setPlaybackState('paused');
+    const mins = typeof idleMinutes === 'number' && idleMinutes >= 1 ? Math.round(idleMinutes) : null;
+    showToast(
+      `Paused${mins ? ` for ${mins} min` : ''}, so the GPU was released to save money. ` +
+      'Press play to resume (it may take a minute to warm up again).',
+      { sticky: true },
+    );
+    renderStatus();
   }
 
   function connectWebSocket() {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    if (transportMode === 'http') return;
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws`;
-    setPill(connBadge, 'Connecting...', 'warn');
-
-    let opened = false;
-    const socket = new WebSocket(wsUrl);
+    const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
     socket.binaryType = 'arraybuffer';
     ws = socket;
+    let opened = false;
+    let idleMinutes = null;
 
     const fallbackTimer = setTimeout(() => {
       if (!opened) {
-        try { socket.close(); } catch (_e) {}
+        try { socket.close(); } catch (_e) { /* ignore */ }
         connectHttpFallback();
       }
     }, 4500);
@@ -235,37 +668,36 @@
       opened = true;
       clearTimeout(fallbackTimer);
       transportMode = 'ws';
-      setPill(connBadge, 'Live · WS', 'ok');
-      setBanner('');
-      if (accessToken) {
-        socket.send(JSON.stringify({ type: 'auth', token: accessToken }));
-      }
-      socket.send(JSON.stringify({ type: 'prompts', prompts: activePromptPayload() }));
-      if (playing) {
-        socket.send(JSON.stringify({ type: 'play' }));
-      }
+      if (accessToken) socket.send(JSON.stringify({ type: 'auth', token: accessToken }));
+      onConnected();
     };
 
     socket.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
-        pushPcmBuffer(event.data);
+        pushPcm(event.data);
         return;
       }
+      let msg;
       try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === 'ready') {
-          updateServerMetadata(msg);
-        } else if (msg.type === 'telemetry') {
-          updateRtfDisplay(msg.rtf, msg.ms_per_frame);
-        } else if (msg.type === 'error') {
-          if (msg.message === 'Unauthorized') {
-            showAuthModal();
-          } else {
-            setBanner(msg.message, true);
-          }
-        }
+        msg = JSON.parse(event.data);
       } catch (_e) {
-        // Ignore malformed frame
+        return;
+      }
+      if (msg.type === 'ready') {
+        serverInfo = { ...serverInfo, ...msg };
+        renderStatus();
+      } else if (msg.type === 'telemetry') {
+        lastRtf = msg.rtf;
+      } else if (msg.type === 'idle') {
+        idleMinutes = msg.idle_minutes;
+      } else if (msg.type === 'error') {
+        if (msg.message === 'Unauthorized') {
+          showAuthModal();
+        } else if (msg.message === 'Model loading') {
+          serverReady = false;
+        } else {
+          showToast(msg.message);
+        }
       }
     };
 
@@ -281,73 +713,65 @@
       if (ws === socket) ws = null;
       if (!opened) return;
       transportMode = 'disconnected';
+      renderStatus();
       if (ev.code === 1008 && ev.reason === 'Unauthorized') {
         showAuthModal();
         return;
       }
-      setPill(connBadge, 'Reconnecting...', 'warn');
-      reconnectTimer = setTimeout(connectWebSocket, 1500);
+      if (ev.code === 4000 || idleMinutes !== null) {
+        enterSleep(idleMinutes);
+        return;
+      }
+      if (playbackState === 'playing') setPlaybackState('loading');
+      scheduleReconnect(ev.code === 1013 ? 3000 : 1500);
     };
   }
 
   async function connectHttpFallback() {
-    if (transportMode === 'http') return;
-    setPill(connBadge, 'Connecting HTTP...', 'warn');
+    if (transportMode === 'http' || httpConnecting) return;
+    httpConnecting = true;
     try {
-      const resp = await fetch('/api/session', {
-        method: 'POST',
-        headers: authHeaders(),
-      });
+      const resp = await fetch('/api/session', { method: 'POST', headers: authHeaders() });
       if (resp.status === 401) {
         showAuthModal();
         return;
       }
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       httpSessionId = data.session_id;
       transportMode = 'http';
-      setPill(connBadge, 'Live · HTTP', 'ok');
-      setBanner('Connected via HTTP streaming fallback (Colab/proxy compatible).');
-
-      await sendControl({ type: 'prompts', prompts: activePromptPayload() });
-      if (playing) {
-        await sendControl({ type: 'play' });
-      }
+      onConnected();
       pumpHttpStream(httpSessionId);
     } catch (_err) {
       transportMode = 'disconnected';
-      setPill(connBadge, 'Offline', 'err');
-      setBanner('Could not reach server. Retrying...', true);
-      reconnectTimer = setTimeout(connectWebSocket, 2500);
+      renderStatus();
+      scheduleReconnect(2500);
+    } finally {
+      httpConnecting = false;
     }
   }
 
   function decodeBase64ToArrayBuffer(b64) {
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return bytes.buffer;
   }
 
   async function pumpHttpStream(sid) {
     if (httpAbortCtrl) httpAbortCtrl.abort();
     httpAbortCtrl = new AbortController();
+    let idleEvent = null;
     try {
       const resp = await fetch(`/api/stream/${encodeURIComponent(sid)}`, {
         headers: authHeaders(),
         signal: httpAbortCtrl.signal,
       });
-      if (!resp.ok || !resp.body) {
-        throw new Error(`Stream HTTP ${resp.status}`);
-      }
+      if (!resp.ok || !resp.body) throw new Error(`Stream HTTP ${resp.status}`);
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let carry = '';
-      while (true) {
+      for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         carry += decoder.decode(value, { stream: true });
@@ -356,328 +780,198 @@
         for (const line of lines) {
           if (!line.trim()) continue;
           const chunk = JSON.parse(line);
-          if (chunk.pcm_b64) {
-            pushPcmBuffer(decodeBase64ToArrayBuffer(chunk.pcm_b64));
-          }
-          if (typeof chunk.rtf === 'number') {
-            updateRtfDisplay(chunk.rtf, chunk.ms_per_frame);
-          }
+          if (chunk.pcm_b64) pushPcm(decodeBase64ToArrayBuffer(chunk.pcm_b64));
+          if (typeof chunk.rtf === 'number') lastRtf = chunk.rtf;
+          if (chunk.event === 'idle') idleEvent = chunk;
         }
       }
     } catch (_err) {
-      if (transportMode === 'http') {
-        transportMode = 'disconnected';
-        setPill(connBadge, 'Reconnecting...', 'warn');
-        reconnectTimer = setTimeout(connectWebSocket, 2000);
+      // Fall through to reconnect.
+    }
+    if (transportMode === 'http') {
+      httpSessionId = null;
+      if (idleEvent) {
+        enterSleep(idleEvent.idle_minutes);
+        return;
       }
+      transportMode = 'disconnected';
+      if (playbackState === 'playing') setPlaybackState('loading');
+      renderStatus();
+      scheduleReconnect(2000);
     }
   }
 
-  async function fetchInitialStatus() {
+  // ---------------------------------------------------------------------------
+  // Server readiness (scale-to-zero GPU cold starts take ~1-2 minutes)
+  // ---------------------------------------------------------------------------
+
+  function describeStage(info) {
+    const stage = info.stage && info.stage !== 'starting' ? info.stage : 'Starting server';
+    return `Warming up ${modelLabel(info)} on the GPU: ${stage}… (${Math.round(info.loading_seconds || 0)}s)`;
+  }
+
+  async function pollStatus() {
+    clearTimeout(statusPollTimer);
+    statusPollTimer = null;
+    if (sleeping) return; // Don't wake a released GPU until the user presses play.
+    let info = null;
     try {
-      const resp = await fetch('/api/status', { headers: authHeaders() });
+      const resp = await fetch('/api/status', {
+        headers: authHeaders(),
+        cache: 'no-store',
+        redirect: 'manual',
+      });
+      if (resp.type === 'opaqueredirect') {
+        // Identity-Aware Proxy (or another SSO proxy) wants a fresh sign-in.
+        showToast('Your sign-in session expired. Reload the page to continue.', { sticky: true });
+        statusPollTimer = setTimeout(pollStatus, 15000);
+        return;
+      }
       if (resp.status === 401) {
         showAuthModal();
-        return false;
+        return;
       }
-      if (resp.ok) {
-        const info = await resp.json();
-        updateServerMetadata(info);
-        return true;
-      }
-    } catch (_err) {
-      // Server may still be warming up
+      if (resp.ok) info = await resp.json();
+    } catch (_e) {
+      info = null;
     }
-    return true;
+
+    if (!info) {
+      serverInfo = null;
+      renderStatus();
+      statusPollTimer = setTimeout(pollStatus, 3000);
+      return;
+    }
+
+    serverInfo = info;
+    serverReady = Boolean(info.ready);
+    renderStatus();
+
+    if (info.ready) {
+      if (loadingToastActive) hideToast();
+      if (FORCE_HTTP) {
+        connectHttpFallback();
+      } else {
+        connectWebSocket();
+      }
+    } else if (info.error) {
+      showToast(`The model failed to load on the server: ${info.error}`, { sticky: true });
+      statusPollTimer = setTimeout(pollStatus, 10000);
+    } else {
+      if (loadingToastActive || playbackState === 'loading' || !toastEl.classList.contains('showing')) {
+        showToast(describeStage(info), { sticky: true });
+        loadingToastActive = true;
+      }
+      statusPollTimer = setTimeout(pollStatus, 2000);
+    }
   }
+
+  // ---------------------------------------------------------------------------
+  // Access token (only when the server sets APP_ACCESS_TOKEN)
+  // ---------------------------------------------------------------------------
 
   function showAuthModal() {
     authModal.classList.remove('modal-hidden');
     authInput.focus();
   }
 
-  authForm.addEventListener('submit', async (ev) => {
+  authForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
     accessToken = authInput.value.trim();
     authInput.value = '';
     authModal.classList.add('modal-hidden');
-    const ok = await fetchInitialStatus();
-    if (ok) connectWebSocket();
+    pollStatus();
   });
 
   // ---------------------------------------------------------------------------
-  // Prompt DJ Pad Grid & SVG Rotary Knob Renderer (100% XSS-Safe DOM)
+  // MIDI CC control (Web MIDI API)
   // ---------------------------------------------------------------------------
 
-  const ARC_RADIUS = 40;
-  const ARC_CIRCUMFERENCE = 2 * Math.PI * ARC_RADIUS;
-  const ARC_SPAN = 0.75; // 270 degree dial sweep
-
-  function updatePadVisual(pad, dom) {
-    const norm = Math.max(0, Math.min(1, pad.weight / 2.0));
-    const dashLen = ARC_CIRCUMFERENCE * ARC_SPAN * norm;
-    dom.arcFg.setAttribute('stroke-dasharray', `${dashLen.toFixed(2)} ${ARC_CIRCUMFERENCE.toFixed(2)}`);
-    dom.valLabel.textContent = pad.weight.toFixed(2);
-    dom.slider.value = pad.weight.toFixed(2);
-
-    if (pad.weight > 0.005) {
-      dom.card.classList.add('active');
-      dom.card.style.setProperty('--pad-color', pad.palette.color);
-      dom.card.style.setProperty('--pad-glow', pad.palette.glow);
-      dom.dot.setAttribute('opacity', '1');
-    } else {
-      dom.card.classList.remove('active');
-      dom.dot.setAttribute('opacity', '0.25');
+  function renderLearnMode() {
+    for (const view of views.values()) {
+      const learning = view.prompt.id === learnPromptId;
+      view.root.classList.toggle('learn-mode', learning);
+      view.cc.textContent = learning ? 'Learn' : `CC:${view.prompt.cc}`;
     }
-
-    // Position indicator dot along the 270-degree dial arc (starts at 135 deg)
-    const angleDeg = 135 + norm * 270;
-    const rad = (angleDeg * Math.PI) / 180;
-    const dx = 54 + 31 * Math.cos(rad);
-    const dy = 54 + 31 * Math.sin(rad);
-    dom.dot.setAttribute('cx', dx.toFixed(1));
-    dom.dot.setAttribute('cy', dy.toFixed(1));
   }
 
-  function createKnobSvg(color) {
-    const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 108 108');
-    svg.setAttribute('class', 'knob-svg');
-    svg.setAttribute('aria-hidden', 'true');
-
-    const bgCircle = document.createElementNS(SVG_NS, 'circle');
-    bgCircle.setAttribute('cx', '54');
-    bgCircle.setAttribute('cy', '54');
-    bgCircle.setAttribute('r', '34');
-    bgCircle.setAttribute('fill', '#101420');
-    bgCircle.setAttribute('stroke', '#2a334a');
-    bgCircle.setAttribute('stroke-width', '1.5');
-    svg.appendChild(bgCircle);
-
-    const track = document.createElementNS(SVG_NS, 'circle');
-    track.setAttribute('cx', '54');
-    track.setAttribute('cy', '54');
-    track.setAttribute('r', String(ARC_RADIUS));
-    track.setAttribute('fill', 'none');
-    track.setAttribute('stroke', '#252d42');
-    track.setAttribute('stroke-width', '6');
-    track.setAttribute('stroke-linecap', 'round');
-    track.setAttribute(
-      'stroke-dasharray',
-      `${(ARC_CIRCUMFERENCE * ARC_SPAN).toFixed(2)} ${ARC_CIRCUMFERENCE.toFixed(2)}`
-    );
-    track.setAttribute('transform', 'rotate(135 54 54)');
-    svg.appendChild(track);
-
-    const arcFg = document.createElementNS(SVG_NS, 'circle');
-    arcFg.setAttribute('cx', '54');
-    arcFg.setAttribute('cy', '54');
-    arcFg.setAttribute('r', String(ARC_RADIUS));
-    arcFg.setAttribute('fill', 'none');
-    arcFg.setAttribute('stroke', color);
-    arcFg.setAttribute('stroke-width', '6');
-    arcFg.setAttribute('stroke-linecap', 'round');
-    arcFg.setAttribute('transform', 'rotate(135 54 54)');
-    svg.appendChild(arcFg);
-
-    const dot = document.createElementNS(SVG_NS, 'circle');
-    dot.setAttribute('r', '4');
-    dot.setAttribute('fill', color);
-    svg.appendChild(dot);
-
-    return { svg, arcFg, dot };
+  function refreshMidiInputs() {
+    const inputs = midiAccess ? [...midiAccess.inputs.values()] : [];
+    midiSelect.replaceChildren();
+    if (inputs.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No devices found';
+      midiSelect.appendChild(opt);
+      activeMidiInputId = null;
+      return;
+    }
+    if (!inputs.some((i) => i.id === activeMidiInputId)) activeMidiInputId = inputs[0].id;
+    for (const input of inputs) {
+      const opt = document.createElement('option');
+      opt.value = input.id;
+      opt.textContent = input.name || input.id;
+      midiSelect.appendChild(opt);
+      input.onmidimessage = onMidiMessage;
+    }
+    midiSelect.value = activeMidiInputId;
   }
 
-  function renderPads() {
-    padGrid.replaceChildren();
-
-    pads.forEach((pad) => {
-      const card = document.createElement('div');
-      card.className = 'pad';
-
-      const removeBtn = document.createElement('button');
-      removeBtn.type = 'button';
-      removeBtn.className = 'pad-remove';
-      removeBtn.setAttribute('aria-label', 'Remove prompt pad');
-      removeBtn.textContent = '×';
-      removeBtn.addEventListener('click', () => {
-        const idx = pads.findIndex((p) => p.id === pad.id);
-        if (idx >= 0) {
-          pads.splice(idx, 1);
-          renderPads();
-          schedulePromptSync();
-        }
-      });
-      card.appendChild(removeBtn);
-
-      const knobWrap = document.createElement('div');
-      knobWrap.className = 'knob-wrap';
-      knobWrap.title = 'Drag up/down to adjust weight, double-click to toggle';
-
-      const { svg, arcFg, dot } = createKnobSvg(pad.palette.color);
-      knobWrap.appendChild(svg);
-
-      const center = document.createElement('div');
-      center.className = 'knob-center';
-      const valLabel = document.createElement('span');
-      valLabel.className = 'knob-val';
-      const hint = document.createElement('span');
-      hint.className = 'knob-hint';
-      hint.textContent = 'weight';
-      center.appendChild(valLabel);
-      center.appendChild(hint);
-      knobWrap.appendChild(center);
-      card.appendChild(knobWrap);
-
-      const slider = document.createElement('input');
-      slider.type = 'range';
-      slider.className = 'pad-slider';
-      slider.min = '0';
-      slider.max = '2';
-      slider.step = '0.05';
-      slider.setAttribute('aria-label', `Weight for ${pad.text}`);
-      card.appendChild(slider);
-
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.className = 'pad-input';
-      input.maxLength = 160;
-      input.placeholder = 'Enter musical style...';
-      input.value = pad.text;
-      card.appendChild(input);
-
-      const dom = { card, arcFg, dot, valLabel, slider };
-      updatePadVisual(pad, dom);
-
-      const applyWeight = (w) => {
-        pad.weight = Math.max(0, Math.min(2, Math.round(w * 20) / 20));
-        updatePadVisual(pad, dom);
-        schedulePromptSync();
-      };
-
-      // Vertical drag interaction on the rotary dial
-      let dragStartY = 0;
-      let dragStartWeight = 0;
-      knobWrap.addEventListener('pointerdown', (ev) => {
-        ev.preventDefault();
-        knobWrap.setPointerCapture(ev.pointerId);
-        dragStartY = ev.clientY;
-        dragStartWeight = pad.weight;
-      });
-      knobWrap.addEventListener('pointermove', (ev) => {
-        if (!knobWrap.hasPointerCapture(ev.pointerId)) return;
-        const dy = dragStartY - ev.clientY;
-        applyWeight(dragStartWeight + dy / 90.0);
-      });
-      knobWrap.addEventListener('dblclick', () => {
-        applyWeight(pad.weight > 0.05 ? 0.0 : 1.0);
-      });
-      knobWrap.addEventListener('wheel', (ev) => {
-        ev.preventDefault();
-        const delta = ev.deltaY < 0 ? 0.1 : -0.1;
-        applyWeight(pad.weight + delta);
-      }, { passive: false });
-
-      slider.addEventListener('input', () => {
-        applyWeight(parseFloat(slider.value));
-      });
-
-      input.addEventListener('input', () => {
-        pad.text = input.value;
-        schedulePromptSync();
-      });
-
-      padGrid.appendChild(card);
-    });
-
-    addPadBtn.disabled = pads.length >= MAX_PADS;
+  function onMidiMessage(event) {
+    if (event.currentTarget && event.currentTarget.id !== activeMidiInputId) return;
+    const data = event.data;
+    if (!data || data.length < 3) return;
+    if ((data[0] & 0xf0) !== 0xb0) return; // Control Change only.
+    const cc = data[1];
+    const value = data[2];
+    if (learnPromptId) {
+      const prompt = prompts.find((p) => p.id === learnPromptId);
+      if (prompt) prompt.cc = cc;
+      learnPromptId = null;
+      renderLearnMode();
+      return;
+    }
+    for (const prompt of prompts) {
+      if (prompt.cc === cc) setWeight(prompt, (value / 127) * MAX_WEIGHT);
+    }
   }
 
-  // ---------------------------------------------------------------------------
-  // Transport Controls & Live Spectrum Visualizer
-  // ---------------------------------------------------------------------------
-
-  playBtn.addEventListener('click', async () => {
-    await ensureAudioReady();
-    playing = !playing;
-    if (playing) {
-      if (activePromptPayload().length === 0 && pads.length > 0) {
-        pads[0].weight = 1.0;
-        renderPads();
+  midiBtn.addEventListener('click', async () => {
+    showMidi = !showMidi;
+    midiBtn.classList.toggle('active', showMidi);
+    appEl.classList.toggle('show-cc', showMidi);
+    midiSelect.classList.toggle('invisible', !showMidi);
+    if (!showMidi) {
+      learnPromptId = null;
+      renderLearnMode();
+      return;
+    }
+    if (!midiAccess) {
+      if (!navigator.requestMIDIAccess) {
+        showToast('Web MIDI is not supported in this browser.');
+        return;
       }
-      playBtn.classList.add('playing');
-      playBtnLabel.textContent = 'Pause';
-      workletNode.port.postMessage({ type: 'play' });
-      await sendControl({ type: 'prompts', prompts: activePromptPayload() });
-      await sendControl({ type: 'play' });
-    } else {
-      playBtn.classList.remove('playing');
-      playBtnLabel.textContent = 'Play';
-      workletNode.port.postMessage({ type: 'pause' });
-      await sendControl({ type: 'pause' });
+      try {
+        midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+        midiAccess.onstatechange = refreshMidiInputs;
+      } catch (_e) {
+        showToast('MIDI access was denied.');
+        return;
+      }
     }
+    refreshMidiInputs();
   });
 
-  resetBtn.addEventListener('click', async () => {
-    if (workletNode) {
-      workletNode.port.postMessage({ type: 'reset' });
-    }
-    await sendControl({ type: 'reset' });
+  midiSelect.addEventListener('change', () => {
+    activeMidiInputId = midiSelect.value || null;
   });
 
-  clearBtn.addEventListener('click', () => {
-    pads.forEach((p) => { p.weight = 0.0; });
-    renderPads();
-    schedulePromptSync();
-  });
-
-  addPadBtn.addEventListener('click', () => {
-    if (pads.length >= MAX_PADS) return;
-    const idx = pads.length;
-    pads.push({
-      id: nextPadId++,
-      text: 'New musical style',
-      weight: 0.0,
-      palette: PALETTE[idx % PALETTE.length],
-    });
-    renderPads();
-  });
-
-  volumeSlider.addEventListener('input', () => {
-    if (gainNode && audioCtx) {
-      gainNode.gain.setTargetAtTime(parseFloat(volumeSlider.value), audioCtx.currentTime, 0.02);
-    }
-  });
-
-  function drawVisualizer() {
-    requestAnimationFrame(drawVisualizer);
-    const ctx = visualizerCanvas.getContext('2d');
-    const w = visualizerCanvas.width;
-    const h = visualizerCanvas.height;
-    ctx.clearRect(0, 0, w, h);
-
-    const bars = 28;
-    const barW = (w - 16) / bars;
-    let bins = null;
-    if (analyserNode && playing) {
-      bins = new Uint8Array(analyserNode.frequencyBinCount);
-      analyserNode.getByteFrequencyData(bins);
-    }
-
-    for (let i = 0; i < bars; i++) {
-      const mag = bins ? (bins[i * 2] / 255.0) : 0.04;
-      const bh = Math.max(3, mag * (h - 10));
-      const x = 8 + i * barW + 1;
-      const y = (h - bh) / 2;
-      ctx.fillStyle = playing ? '#2dd4bf' : '#334155';
-      ctx.fillRect(x, y, Math.max(2, barW - 3), bh);
-    }
-  }
-
+  // ---------------------------------------------------------------------------
   // Boot
-  renderPads();
-  drawVisualizer();
-  fetchInitialStatus().then((ok) => {
-    if (ok) connectWebSocket();
-  });
+  // ---------------------------------------------------------------------------
+
+  renderPrompts();
+  setPlaybackState('stopped');
+  requestAnimationFrame(animate);
+  pollStatus();
 })();

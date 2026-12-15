@@ -46,9 +46,15 @@ class ServerConfig:
   dtype_mode: str = "auto"  # auto -> float16 on T4, bfloat16 on L4/A100/H100
   cast_params: bool = True  # Cast large depthformer weights to compute_dtype
   use_mapper: bool = True  # Use MusicCoCa pMF text->audio mapper
-  temperature: float = 1.25
+  # Sampling / guidance defaults match magenta_rt.jax.system.MagentaRTSystem.
+  temperature: float = 1.3
   top_k: int = 40
   cfg_musiccoca: float = 3.0
+  cfg_notes: float = 1.0
+  cfg_drums: float = 1.0
+  # Max audio the server generates ahead of real time (= client jitter buffer).
+  # Larger is more robust to network jitter; smaller reacts faster to knobs.
+  stream_lead_ms: int = 1000
   download_source: str = "gcs"
   magenta_home: Path = dataclasses.field(
       default_factory=lambda: Path.home() / "Documents" / "Magenta"
@@ -60,7 +66,10 @@ class ServerConfig:
   max_concurrent_streams: int = 1
   access_token: str | None = None
   allowed_origins: tuple[str, ...] = ()
-  allow_iframe: bool = False
+  # Cost control. GPU instances on Cloud Run are billed for their whole lifetime
+  # (including idle) and an open connection keeps an instance alive, so paused
+  # or forgotten tabs are disconnected to let the service scale to zero.
+  idle_disconnect_s: float = 300.0  # Close streams paused this long (0 = never)
 
   @classmethod
   def from_env(cls) -> ServerConfig:
@@ -108,9 +117,12 @@ class ServerConfig:
         dtype_mode=dtype_mode,
         cast_params=_parse_bool(os.environ.get("MRT_CAST_PARAMS"), True),
         use_mapper=_parse_bool(os.environ.get("MRT_USE_MAPPER"), True),
-        temperature=_parse_float(os.environ.get("MRT_TEMPERATURE"), 1.25, 0.1, 2.5),
+        temperature=_parse_float(os.environ.get("MRT_TEMPERATURE"), 1.3, 0.1, 2.5),
         top_k=_parse_int(os.environ.get("MRT_TOP_K"), 40, 1, 1024),
-        cfg_musiccoca=_parse_float(os.environ.get("MRT_CFG_STYLE"), 3.0, 0.0, 7.0),
+        cfg_musiccoca=_parse_float(os.environ.get("MRT_CFG_STYLE"), 3.0, -1.0, 7.0),
+        cfg_notes=_parse_float(os.environ.get("MRT_CFG_NOTES"), 1.0, -1.0, 7.0),
+        cfg_drums=_parse_float(os.environ.get("MRT_CFG_DRUMS"), 1.0, -1.0, 7.0),
+        stream_lead_ms=_parse_int(os.environ.get("MRT_STREAM_LEAD_MS"), 1000, 200, 4000),
         download_source=download_source,
         magenta_home=magenta_home,
         jax_cache_dir=jax_cache_dir,
@@ -122,7 +134,9 @@ class ServerConfig:
         ),
         access_token=access_token,
         allowed_origins=allowed_origins,
-        allow_iframe=_parse_bool(os.environ.get("ALLOW_IFRAME"), False),
+        idle_disconnect_s=_parse_float(
+            os.environ.get("MRT_IDLE_DISCONNECT_MIN"), 5.0, 0.0, 1440.0
+        ) * 60.0,
     )
 
   @property

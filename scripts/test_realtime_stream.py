@@ -7,7 +7,7 @@ blends, dynamically shifts prompt weights mid-stream, verifies non-silent stereo
 
 Usage:
   python3 scripts/test_realtime_stream.py --url http://127.0.0.1:8000
-  python3 scripts/test_realtime_stream.py --url https://your-app.modal.run --duration 12 --save-wav out.wav
+  python3 scripts/test_realtime_stream.py --url https://your-service.run.app --duration 12 --save-wav out.wav
   python3 scripts/test_realtime_stream.py --url https://your-service.run.app --token "$APP_ACCESS_TOKEN"
 """
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -26,13 +27,46 @@ import numpy as np
 import websockets
 
 
-def _http_get_json(url: str, token: str | None) -> dict:
+def _auth_headers(token: str | None) -> dict[str, str]:
   headers = {}
   if token:
     headers["Authorization"] = f"Bearer {token}"
-  req = urllib.request.Request(url, headers=headers)
+  # Private (IAM-protected) Cloud Run services: pass a Google ID token in
+  # X-Serverless-Authorization so `Authorization` stays free for the app token.
+  if _CLOUD_RUN_ID_TOKEN:
+    headers["X-Serverless-Authorization"] = f"Bearer {_CLOUD_RUN_ID_TOKEN}"
+  return headers
+
+
+_CLOUD_RUN_ID_TOKEN: str | None = None
+
+
+def _http_get_json(url: str, token: str | None) -> dict:
+  req = urllib.request.Request(url, headers=_auth_headers(token))
   with urllib.request.urlopen(req, timeout=30) as resp:
     return json.loads(resp.read().decode("utf-8"))
+
+
+def wait_until_ready(base_url: str, token: str | None, timeout_sec: float) -> dict:
+  """Poll /api/status until the model is loaded (GPU cold starts take minutes)."""
+  deadline = time.monotonic() + timeout_sec
+  last_stage = None
+  while True:
+    try:
+      status = _http_get_json(f"{base_url.rstrip('/')}/api/status", token)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      status = {"ready": False, "stage": f"unreachable ({exc})"}
+    if status.get("ready", True):
+      return status
+    if status.get("error"):
+      raise RuntimeError(f"Server failed to load the model: {status['error']}")
+    stage = status.get("stage")
+    if stage != last_stage:
+      print(f"Waiting for model: {stage} ({status.get('loading_seconds', '?')}s)")
+      last_stage = stage
+    if time.monotonic() > deadline:
+      raise TimeoutError(f"Model not ready after {timeout_sec:.0f}s (last stage: {stage})")
+    time.sleep(3)
 
 
 def _to_ws_url(base_url: str) -> str:
@@ -46,8 +80,9 @@ async def verify_ws_stream(
     duration_sec: float,
     token: str | None,
     save_wav: str | None,
+    ready_timeout_sec: float = 600.0,
 ) -> dict:
-  status = _http_get_json(f"{base_url.rstrip('/')}/api/status", token)
+  status = wait_until_ready(base_url, token, ready_timeout_sec)
   print("Server status:", json.dumps(status, indent=2))
 
   sample_rate = int(status.get("sample_rate", 48000))
@@ -55,7 +90,7 @@ async def verify_ws_stream(
   bytes_per_sec = sample_rate * channels * 2  # 16-bit PCM
 
   ws_url = _to_ws_url(base_url)
-  extra_headers = {"Authorization": f"Bearer {token}"} if token else None
+  extra_headers = _auth_headers(token) or None
 
   pcm_chunks: list[bytes] = []
   rtfs: list[float] = []
@@ -180,10 +215,31 @@ def main() -> None:
   parser.add_argument("--duration", type=float, default=10.0, help="Seconds of audio to stream")
   parser.add_argument("--token", default=None, help="Optional APP_ACCESS_TOKEN")
   parser.add_argument("--save-wav", default=None, help="Optional path to save streamed WAV")
+  parser.add_argument(
+      "--ready-timeout",
+      type=float,
+      default=600.0,
+      help="Seconds to wait for the model to finish loading (cold starts)",
+  )
+  parser.add_argument(
+      "--gcloud-auth",
+      action="store_true",
+      help="Private Cloud Run service: authenticate with `gcloud auth print-identity-token`",
+  )
   args = parser.parse_args()
 
+  if args.gcloud_auth:
+    global _CLOUD_RUN_ID_TOKEN  # pylint: disable=global-statement
+    _CLOUD_RUN_ID_TOKEN = subprocess.check_output(
+        ["gcloud", "auth", "print-identity-token"], text=True
+    ).strip()
+
   try:
-    asyncio.run(verify_ws_stream(args.url, args.duration, args.token, args.save_wav))
+    asyncio.run(
+        verify_ws_stream(
+            args.url, args.duration, args.token, args.save_wav, args.ready_timeout
+        )
+    )
   except Exception as exc:
     print(f"FAIL: {exc}", file=sys.stderr)
     sys.exit(1)

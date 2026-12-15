@@ -1,10 +1,16 @@
 # Declarative Cloud Run service definition (NVIDIA L4, scale-to-zero).
-# Replace YOUR_PROJECT and YOUR_REGION, then apply with:
+# Mirrors the flags used by deploy/cloudrun/deploy.sh. Replace YOUR_PROJECT
+# (and the region in the image path), then apply with:
 #   gcloud run services replace deploy/cloudrun/service.yaml --region=us-central1
+# Public access (optional):
+#   gcloud run services add-iam-policy-binding mrt2-prompt-dj --region=us-central1 \
+#     --member=allUsers --role=roles/run.invoker
 apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:
   name: mrt2-prompt-dj
+  labels:
+    app: prompt-dj
   annotations:
     run.googleapis.com/launch-stage: GA
 spec:
@@ -12,9 +18,10 @@ spec:
     metadata:
       annotations:
         autoscaling.knative.dev/minScale: "0"
-        autoscaling.knative.dev/maxScale: "3"
-        run.googleapis.com/gpu-zonal-redundancy-disabled: "true"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/cpu-throttling: "false"
         run.googleapis.com/startup-cpu-boost: "true"
+        run.googleapis.com/gpu-zonal-redundancy-disabled: "true"
     spec:
       containerConcurrency: 16
       timeoutSeconds: 3600
@@ -35,15 +42,22 @@ spec:
               value: "1"
             - name: MAX_CONCURRENT_STREAMS
               value: "1"
+            # Cost control: hang up on paused tabs so the idle instance can
+            # scale to zero (Cloud Run bills GPU instances while they run).
+            - name: MRT_IDLE_DISCONNECT_MIN
+              value: "5"
           resources:
             limits:
               cpu: "4"
-              memory: "24Gi"
+              memory: "16Gi"
               nvidia.com/gpu: "1"
+          # The server binds immediately and loads the model in the background,
+          # so the startup probe only checks liveness. /health reports readiness.
           startupProbe:
             httpGet:
-              path: /health
+              path: /healthz
               port: 8080
-            initialDelaySeconds: 10
+            initialDelaySeconds: 0
+            timeoutSeconds: 5
             periodSeconds: 5
             failureThreshold: 60

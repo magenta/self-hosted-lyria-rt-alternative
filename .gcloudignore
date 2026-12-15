@@ -1,0 +1,22 @@
+# Files excluded from `gcloud builds submit` / Cloud Shell deploy uploads.
+.git
+.gitignore
+.gcloudignore
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+*.wav
+*.safetensors
+*.tflite
+.cache/
+jax_cache/
+.env
+.env.local
+.DS_Store
+.vscode/
+.idea/

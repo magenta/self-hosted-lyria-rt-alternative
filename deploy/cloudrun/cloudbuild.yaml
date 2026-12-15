@@ -1,0 +1,58 @@
+# Cloud Build pipeline used by deploy/cloudrun/deploy.sh.
+#
+# - Reuses the previously pushed image as a layer cache, so redeploys only
+#   rebuild the small application layer (CUDA/JAX + weights layers are reused).
+# - Optionally runs the real MRT2 engine on CPU inside the new image
+#   (_SMOKE_TEST=1) before pushing, to catch dependency/API breakage early.
+#
+# Manual usage:
+#   gcloud builds submit . --config=deploy/cloudrun/cloudbuild.yaml \
+#     --substitutions=_IMAGE=us-central1-docker.pkg.dev/PROJECT/prompt-dj/mrt2-prompt-dj:mrt2_small
+
+substitutions:
+  _IMAGE: ''
+  _MODEL_SIZE: mrt2_small
+  _PREFETCH_WEIGHTS: '1'
+  _SMOKE_TEST: '0'
+
+steps:
+  - id: pull-cache
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - docker pull "${_IMAGE}" || echo "No cached image yet (first build)."
+
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    env:
+      - DOCKER_BUILDKIT=1
+    args:
+      - build
+      - --build-arg=MRT_MODEL_SIZE=${_MODEL_SIZE}
+      - --build-arg=PREFETCH_WEIGHTS=${_PREFETCH_WEIGHTS}
+      - --build-arg=BUILDKIT_INLINE_CACHE=1
+      - --cache-from=${_IMAGE}
+      - --tag=${_IMAGE}
+      - .
+
+  - id: smoke-test
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        if [ "${_SMOKE_TEST}" = "1" ]; then
+          docker run --rm -e JAX_PLATFORMS=cpu -e MRT_DTYPE=bfloat16 "${_IMAGE}" \
+            python3 scripts/smoke_test_engine.py --chunks 2
+        else
+          echo "Skipping CPU engine smoke test (set SMOKE_TEST=1 to enable)."
+        fi
+
+images:
+  - ${_IMAGE}
+
+timeout: 3600s
+options:
+  machineType: E2_HIGHCPU_32
+  diskSizeGb: 200

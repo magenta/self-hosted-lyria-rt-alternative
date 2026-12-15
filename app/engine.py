@@ -24,7 +24,7 @@ import math
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -32,6 +32,9 @@ from app.assets import ensure_mrt2_assets
 from app.config import ServerConfig
 
 logger = logging.getLogger(__name__)
+
+# Optional hook used by the server to surface model-loading progress in the UI.
+StatusCallback = Callable[[str], None]
 
 SAMPLE_RATE = 48000
 CHANNELS = 2
@@ -43,6 +46,14 @@ MAX_PROMPTS = 16
 MAX_PROMPT_LEN = 200
 MIN_WEIGHT = 0.0
 MAX_WEIGHT = 2.0
+
+# The PromptDJ UI's default knobs. Their MusicCoCa embeddings are computed during
+# warm-up so the first press of play (and each knob's first use) is instant.
+DEFAULT_UI_PROMPTS: tuple[str, ...] = (
+    "Bossa Nova", "Chillwave", "Drum and Bass", "Post Punk", "Shoegaze", "Funk",
+    "Chiptune", "Lush Strings", "Sparkling Arpeggios", "Staccato Rhythms",
+    "Punchy Kick", "Dubstep", "K Pop", "Neo Soul", "Trip Hop", "Thrash",
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -279,8 +290,13 @@ class MockMRT2Engine(BaseStreamingEngine):
 class MRT2JaxEngine(BaseStreamingEngine):
   """Official Magenta RealTime 2 (JAX) low-latency streaming engine."""
 
-  def __init__(self, config: ServerConfig):
+  def __init__(
+      self,
+      config: ServerConfig,
+      status_callback: StatusCallback | None = None,
+  ):
     super().__init__(config)
+    self._status_callback = status_callback
 
     # Set MAGENTA_HOME & JAX compilation cache before importing magenta_rt/jax.
     os.environ["MAGENTA_HOME"] = str(config.magenta_home)
@@ -288,12 +304,14 @@ class MRT2JaxEngine(BaseStreamingEngine):
       config.jax_cache_dir.mkdir(parents=True, exist_ok=True)
       os.environ["JAX_COMPILATION_CACHE_DIR"] = str(config.jax_cache_dir)
 
+    self._report(f"Fetching {config.model_size} + MusicCoCa weights")
     checkpoint_path = ensure_mrt2_assets(
         assets_root=config.assets_root,
         model_size=config.model_size,
         source=config.download_source,
     )
 
+    self._report("Importing JAX / Magenta RT")
     import flax.traverse_util as flaxtu  # pylint: disable=import-outside-toplevel
     import jax  # pylint: disable=import-outside-toplevel
     import jax.numpy as jnp  # pylint: disable=import-outside-toplevel
@@ -322,7 +340,7 @@ class MRT2JaxEngine(BaseStreamingEngine):
     self._device = devices[0]
     self.device_name = getattr(self._device, "device_kind", str(self._device))
     compute_dtype = self._resolve_compute_dtype(config.dtype_mode, self.device_name, jnp)
-    self.compute_dtype_name = str(compute_dtype)
+    self.compute_dtype_name = jnp.dtype(compute_dtype).name
     logger.info(
         "Initializing MRT2 (%s) on %s with compute_dtype=%s (cast_params=%s)",
         config.model_size,
@@ -350,19 +368,20 @@ class MRT2JaxEngine(BaseStreamingEngine):
     ).make()
 
     # Load MusicCoCa TFLite text encoder + pMF mapper + RVQ quantizer.
+    # TFLite interpreters are not thread-safe, so every call is serialized.
+    self._report("Loading MusicCoCa text encoder")
+    self._style_lock = threading.Lock()
     self._style_model = musiccoca.MusicCoCa(
         resource_dir=config.assets_root / "resources" / "musiccoca",
         lazy=True,
     )
     # Warm up text encoder, mapper, and quantizer (skips audio-only models).
-    warm_emb = self._style_model.embed("ambient synth", use_mapper=config.use_mapper)
-    self._style_model.tokenize(warm_emb)
-    self._style_cache = StyleCache(
-        lambda txt: self._style_model.embed(txt, use_mapper=config.use_mapper)
-    )
+    self._style_cache = StyleCache(self._embed_text)
+    self._tokenize_style(self._style_cache.get_embedding("ambient synth"))
 
     # Stream-load safetensors tensor-by-tensor onto GPU to minimize peak host RAM
     # and optionally downcast large Depthformer 2D+ kernels to compute_dtype.
+    self._report(f"Loading {config.model_size} checkpoint onto {self.device_name}")
     logger.info("Loading checkpoint %s ...", checkpoint_path)
     t_load = time.perf_counter()
     flat_params: dict[tuple[str, ...], Any] = {}
@@ -402,11 +421,28 @@ class MRT2JaxEngine(BaseStreamingEngine):
     )
     self._cfg_scales = {
         "musiccoca": config.cfg_musiccoca,
-        "notes": 0.0,
-        "drums": 1.0,
+        "notes": config.cfg_notes,
+        "drums": config.cfg_drums,
     }
     self._gpu_lock = threading.Lock()
     self._compile_and_warmup()
+    self._report("ready")
+
+  def _report(self, stage: str) -> None:
+    logger.info("[MRT2 load] %s", stage)
+    if self._status_callback is not None:
+      try:
+        self._status_callback(stage)
+      except Exception:  # pylint: disable=broad-exception-caught
+        logger.debug("status_callback failed", exc_info=True)
+
+  def _embed_text(self, text: str) -> np.ndarray:
+    with self._style_lock:
+      return self._style_model.embed(text, use_mapper=self.config.use_mapper)
+
+  def _tokenize_style(self, embedding: np.ndarray) -> list[int]:
+    with self._style_lock:
+      return [int(t) for t in self._style_model.tokenize(embedding).tolist()]
 
   @staticmethod
   def _resolve_compute_dtype(dtype_mode: str, device_name: str, jnp: Any) -> Any:
@@ -490,6 +526,7 @@ class MRT2JaxEngine(BaseStreamingEngine):
       )
 
     logger.info("AOT-compiling MRT2 streaming step...")
+    self._report(f"Compiling XLA streaming step on {self.device_name} (one-time, ~1 min)")
     t0 = time.perf_counter()
     block, constants = self._build_conditioning(None)
     self._jit_init_state = _init_state
@@ -499,21 +536,39 @@ class MRT2JaxEngine(BaseStreamingEngine):
     ).compile()
     logger.info("Compilation complete in %.1fs", time.perf_counter() - t0)
 
-    # Warmup run to populate CUDA caches and measure steady-state RTF.
+    # Warmup runs populate CUDA/cuBLAS caches and XLA command buffers (the first
+    # executions are several times slower), then measure steady-state RTF.
+    self._report("Warming up")
     warm_cond = self.encode_prompts([WeightedPrompt("ambient synth pads", 1.0)])
     state = self.init_state()
     _, state, _ = self.generate_chunk_pcm16(state, warm_cond, frames=2)
-    _, state, metrics = self.generate_chunk_pcm16(
-        state, warm_cond, frames=self.config.chunk_frames
-    )
+    timings = []
+    for _ in range(4):
+      _, state, metrics = self.generate_chunk_pcm16(
+          state, warm_cond, frames=self.config.chunk_frames
+      )
+      timings.append(metrics)
+    metrics = min(timings[1:], key=lambda m: m.rtf)
     self.warmup_rtf = round(metrics.rtf, 3)
     self.warmup_ms_per_frame = round(metrics.ms_per_frame, 2)
     logger.info(
-        "Warmup benchmark (%s on %s): %.1f ms/frame (RTF=%.3f, target < 1.0)",
+        "Warmup benchmark (%s on %s): %.1f ms/frame (RTF=%.3f, target < 1.0); "
+        "per-chunk RTFs: %s",
         self.model_size,
         self.device_name,
         metrics.ms_per_frame,
         metrics.rtf,
+        [round(m.rtf, 3) for m in timings],
+    )
+
+    self._report("Caching prompt embeddings")
+    t_emb = time.perf_counter()
+    for text in DEFAULT_UI_PROMPTS:
+      self._style_cache.get_embedding(text)
+    logger.info(
+        "Cached %d default prompt embeddings in %.1fs",
+        len(DEFAULT_UI_PROMPTS),
+        time.perf_counter() - t_emb,
     )
 
   def init_state(self) -> Any:
@@ -527,7 +582,7 @@ class MRT2JaxEngine(BaseStreamingEngine):
     blended = blend_style_embeddings(weighted)
     if blended is None:
       return {"active": False, "tokens": None}
-    tokens = self._style_model.tokenize(blended).tolist()
+    tokens = self._tokenize_style(blended)
     return {"active": True, "tokens": tokens}
 
   def generate_chunk_pcm16(
@@ -574,9 +629,12 @@ class MRT2JaxEngine(BaseStreamingEngine):
     return pcm.tobytes(), state, metrics
 
 
-def create_engine(config: ServerConfig) -> BaseStreamingEngine:
+def create_engine(
+    config: ServerConfig,
+    status_callback: StatusCallback | None = None,
+) -> BaseStreamingEngine:
   """Factory selecting MockMRT2Engine or real MRT2JaxEngine."""
   if config.mock_mode:
     logger.info("Starting in MRT_MOCK=1 mode (CPU synthetic audio)")
     return MockMRT2Engine(config)
-  return MRT2JaxEngine(config)
+  return MRT2JaxEngine(config, status_callback=status_callback)

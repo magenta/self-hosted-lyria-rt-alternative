@@ -1,9 +1,14 @@
+# syntax=docker/dockerfile:1
 # Production GPU container for Google Cloud Run (NVIDIA L4) and local Docker.
 #
-# Build defaults to `mrt2_small` (230M, ~1.6 GB assets) pre-baked into the image
-# for fast scale-to-zero cold starts. To deploy `mrt2_base` (2.4B, ~9.7 GB), pass:
-#   --build-arg MRT_MODEL_SIZE=mrt2_base --build-arg PREFETCH_WEIGHTS=0
-# (or PREFETCH_WEIGHTS=1 if you prefer baking weights into the image).
+# Layers are ordered from least to most frequently changed so Cloud Build can
+# reuse the multi-GB CUDA/JAX and model-weight layers between deploys
+# (see deploy/cloudrun/cloudbuild.yaml, which builds with --cache-from).
+#
+# Defaults to `mrt2_small` (230M, ~1.7 GB of assets) baked into the image for
+# fast scale-to-zero cold starts. For `mrt2_base` (2.4B, ~10.4 GB of assets):
+#   --build-arg MRT_MODEL_SIZE=mrt2_base
+# Pass --build-arg PREFETCH_WEIGHTS=0 to download weights at container start.
 
 FROM python:3.12-slim
 
@@ -12,6 +17,8 @@ ARG PREFETCH_WEIGHTS=1
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOST=0.0.0.0 \
     PORT=8080 \
     MRT_MODEL_SIZE=${MRT_MODEL_SIZE} \
@@ -24,32 +31,37 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     JAX_COMPILATION_CACHE_DIR=/app/cache/jax_cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    libsndfile1 \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /usr/local/bin/uv
+      ca-certificates \
+      libsndfile1 \
+      libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 1000 --shell /bin/bash appuser
 
 WORKDIR /app
 
+# 1) Python dependencies: JAX + CUDA 12 wheels + magenta-rt (largest layer).
+#    Only invalidated when pyproject.toml changes.
 COPY pyproject.toml ./
-COPY app ./app
+RUN pip install --no-cache-dir uv \
+    && uv pip install --system --no-cache -r pyproject.toml --extra cuda \
+    && python3 -c "import jax, flax, sequence_layers, ai_edge_litert, magenta_rt; print('jax', jax.__version__, '| magenta_rt', magenta_rt.__version__)" \
+    && uv pip freeze --system > /app/requirements.lock.txt
 
-RUN uv pip install --system --no-cache \
-    ".[cuda]"
+# 2) Model weights: MusicCoCa text encoder/mapper/quantizer + MRT2 checkpoint.
+#    Files stay root-owned/world-readable; only directories are handed to the
+#    runtime user (a recursive chown would duplicate the multi-GB layer).
+COPY app/__init__.py app/config.py app/assets.py /app/app/
+RUN mkdir -p /app/cache/jax_cache \
+    && if [ "${PREFETCH_WEIGHTS}" = "1" ]; then \
+         python3 -c "import logging; logging.basicConfig(level=logging.INFO); from pathlib import Path; from app.assets import ensure_mrt2_assets; ensure_mrt2_assets(Path('/app/cache/magenta-rt-v3'), '${MRT_MODEL_SIZE}', 'gcs')"; \
+       fi \
+    && find /app/cache -type d -exec chown appuser:appuser {} +
 
-# Optionally pre-fetch MusicCoCa + MRT2 checkpoint at image build time so
-# scale-to-zero Cloud Run instances skip multi-GB downloads on cold boot.
-RUN mkdir -p /app/cache/jax_cache && \
-    if [ "${PREFETCH_WEIGHTS}" = "1" ]; then \
-      python3 -c "from pathlib import Path; from app.assets import ensure_mrt2_assets; ensure_mrt2_assets(Path('/app/cache/magenta-rt-v3'), '${MRT_MODEL_SIZE}', 'gcs')"; \
-    fi
+# 3) Application code (small; changes most often).
+COPY app /app/app
+COPY scripts /app/scripts
 
-# Drop root privileges for runtime security.
-RUN useradd --create-home --shell /bin/bash appuser && \
-    chown -R appuser:appuser /app
 USER appuser
-
 EXPOSE 8080
 
-CMD ["sh", "-c", "python3 -m app.server --host ${HOST} --port ${PORT}"]
+CMD ["sh", "-c", "exec python3 -m app.server --host \"${HOST}\" --port \"${PORT}\""]

@@ -1,16 +1,21 @@
 /**
- * Lock-free stereo PCM16 RingBuffer AudioWorkletProcessor for MRT2 live streaming.
+ * Lock-free stereo PCM16 ring-buffer AudioWorkletProcessor for MRT2 streaming.
  *
  * Receives interleaved Int16 stereo PCM chunks at 48 kHz from the main thread,
- * pre-buffers `prebufferFrames` before opening the audio gate to absorb cloud
- * jitter, and applies smooth fade ramps on startup/underrun to prevent clicks.
+ * pre-buffers before opening the audio gate to absorb network jitter, and
+ * applies short fade ramps on start / pause / underrun to avoid clicks.
+ *
+ * Messages in:  {type: 'pcm16', buffer}, {type: 'play'}, {type: 'pause'},
+ *               {type: 'flush'}
+ * Messages out: {type: 'stats', bufferedMs, underruns},
+ *               {type: 'started'} (gate opened), {type: 'underrun'}
  */
 
 class PcmStreamProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const opts = (options && options.processorOptions) || {};
-    this.sampleRateHz = opts.sampleRate || 48000;
+    this.sampleRateHz = opts.sampleRate || sampleRate || 48000;
     this.channels = 2;
     // 8 seconds of stereo ring buffer capacity.
     this.capacityFrames = Math.floor(this.sampleRateHz * 8);
@@ -20,13 +25,15 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
     this.writeIdx = 0;
     this.availableFrames = 0;
 
-    // Wait for ~280ms of buffered audio before starting playback.
-    this.prebufferFrames = Math.floor(this.sampleRateHz * 0.28);
-    // Drop oldest frames if latency drifts above 2.5 seconds.
-    this.maxLatencyFrames = Math.floor(this.sampleRateHz * 2.5);
+    // Wait for this much buffered audio before (re)starting playback.
+    this.prebufferFrames = Math.floor(this.sampleRateHz * (opts.prebufferSec || 0.3));
+    // If latency drifts above this, drop the oldest audio back to `trimTo`.
+    this.maxLatencyFrames = Math.floor(this.sampleRateHz * 3.0);
+    this.trimToFrames = Math.floor(this.sampleRateHz * 1.0);
 
     this.playing = false;
     this.gateOpen = false;
+    this.flushPending = false;
     this.gain = 0.0;
     this.underruns = 0;
     this.reportCounter = 0;
@@ -35,20 +42,27 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
       const msg = event.data;
       if (!msg) return;
       if (msg.type === 'pcm16') {
-        this._pushInt16(new Int16Array(msg.buffer));
+        if (this.playing) this._pushInt16(new Int16Array(msg.buffer));
       } else if (msg.type === 'play') {
         this.playing = true;
+        this.flushPending = false;
       } else if (msg.type === 'pause') {
+        // Fade out in process(), then drop any stale buffered audio.
         this.playing = false;
-        this.gateOpen = false;
-      } else if (msg.type === 'reset') {
-        this.readIdx = 0;
-        this.writeIdx = 0;
-        this.availableFrames = 0;
-        this.gateOpen = false;
-        this.gain = 0.0;
+        this.flushPending = true;
+      } else if (msg.type === 'flush' || msg.type === 'reset') {
+        this._clear();
       }
     };
+  }
+
+  _clear() {
+    this.readIdx = 0;
+    this.writeIdx = 0;
+    this.availableFrames = 0;
+    this.gateOpen = false;
+    this.gain = 0.0;
+    this.flushPending = false;
   }
 
   _pushInt16(int16Interleaved) {
@@ -64,9 +78,9 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
         this.readIdx = (this.readIdx + 1) % this.capacityFrames;
       }
     }
-    // Keep playback latency bounded if server runs ahead.
+    // Keep playback latency bounded if the server runs far ahead.
     if (this.availableFrames > this.maxLatencyFrames) {
-      const drop = this.availableFrames - Math.floor(this.sampleRateHz * 0.8);
+      const drop = this.availableFrames - this.trimToFrames;
       this.readIdx = (this.readIdx + drop) % this.capacityFrames;
       this.availableFrames -= drop;
     }
@@ -81,14 +95,16 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
 
     if (this.playing && !this.gateOpen && this.availableFrames >= this.prebufferFrames) {
       this.gateOpen = true;
+      this.port.postMessage({ type: 'started' });
     }
 
-    const fadeStep = 1.0 / 480.0; // ~10ms smooth click-free ramp at 48 kHz
+    const fadeStep = 1.0 / 480.0; // ~10 ms click-free ramp at 48 kHz
 
     if (!this.playing || !this.gateOpen || this.availableFrames < blockLen) {
       if (this.playing && this.gateOpen && this.availableFrames < blockLen) {
         this.underruns++;
         this.gateOpen = false;
+        this.port.postMessage({ type: 'underrun', underruns: this.underruns });
       }
       for (let i = 0; i < blockLen; i++) {
         this.gain = Math.max(0.0, this.gain - fadeStep);
@@ -101,6 +117,9 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
           outL[i] = 0.0;
           if (outR) outR[i] = 0.0;
         }
+      }
+      if (this.flushPending && this.gain <= 0.0) {
+        this._clear();
       }
     } else {
       for (let i = 0; i < blockLen; i++) {
