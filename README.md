@@ -1,4 +1,4 @@
-# Lyria RealTime Migration Kit
+# Self-Hosted Lyria RealTime Alternative
 
 **Self-host a drop-in replacement for the Lyria RealTime API.**
 

@@ -1,4 +1,4 @@
-# Lyria RealTime Migration Kit: deploy to Cloud Run
+# Self-Hosted Lyria RealTime Alternative: deploy to Cloud Run
 
 <walkthrough-tutorial-duration duration="30"></walkthrough-tutorial-duration>
 
