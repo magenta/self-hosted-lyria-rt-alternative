@@ -10,6 +10,7 @@ import re
 VALID_MODEL_SIZES = frozenset({"mrt2_small", "mrt2_base"})
 VALID_DTYPE_MODES = frozenset({"auto", "bfloat16", "float16", "float32"})
 VALID_DOWNLOAD_SOURCES = frozenset({"gcs", "hf"})
+DEFAULT_MAGENTA_HOME = Path.home() / "Documents" / "Magenta" / "lyria_rt_migration"
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -60,8 +61,10 @@ class ServerConfig:
   # Larger is more robust to network jitter; smaller reacts faster to knobs.
   stream_lead_ms: int = 1000
   download_source: str = "gcs"
+  # Weights cache. Our own folder, so other Magenta RT tools' files in
+  # ~/Documents/Magenta/magenta-rt-v3 are never touched.
   magenta_home: Path = dataclasses.field(
-      default_factory=lambda: Path.home() / "Documents" / "Magenta"
+      default_factory=lambda: DEFAULT_MAGENTA_HOME
   )
   jax_cache_dir: Path | None = None
   mock_mode: bool = False
@@ -108,7 +111,7 @@ class ServerConfig:
 
     magenta_home = Path(
         os.environ.get(
-            "MAGENTA_HOME", str(Path.home() / "Documents" / "Magenta")
+            "MAGENTA_HOME", str(DEFAULT_MAGENTA_HOME)
         )
     ).expanduser()
 

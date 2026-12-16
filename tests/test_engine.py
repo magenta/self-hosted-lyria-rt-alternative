@@ -146,3 +146,36 @@ def test_mlx_engine_conditioning_and_int16_conversion():
   assert calls[-1]["cfg_scales"] is None and calls[-1]["temperature"] is None
   silence, _, _ = eng.generate_chunk_pcm16(state, {"active": False}, frames=1)
   assert not any(silence) and len(calls) == 2
+
+
+def test_mlx_mode_and_mlxfn_assets(monkeypatch, tmp_path):
+  from app import assets  # pylint: disable=import-outside-toplevel
+  from app import engine as engine_mod  # pylint: disable=import-outside-toplevel
+
+  monkeypatch.delenv("MRT_MLX_MODE", raising=False)
+  assert engine_mod.resolve_mlx_mode() == "auto"
+  monkeypatch.setenv("MRT_MLX_MODE", "python")
+  assert engine_mod.resolve_mlx_mode() == "python"
+  monkeypatch.setenv("MRT_MLX_MODE", "jit")
+  with pytest.raises(ValueError):
+    engine_mod.resolve_mlx_mode()
+
+  assert engine_mod.mlxfn_files("mrt2_small") == (
+      "models/mrt2_small/mrt2_small.mlxfn",
+      "models/mrt2_small/mrt2_small_state.safetensors",
+  )
+  fetched = []
+
+  def fake_download(rel_path, dest):
+    fetched.append(rel_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"x")
+
+  monkeypatch.setattr(assets, "_download_gcs_file", fake_download)
+  cached = tmp_path / "resources" / "musiccoca" / "spm.model"
+  cached.parent.mkdir(parents=True)
+  cached.write_bytes(b"cached")
+  engine_mod.ensure_mlxfn_assets(tmp_path, "mrt2_small")
+  assert "resources/musiccoca/spm.model" not in fetched  # Already there.
+  assert "models/mrt2_small/mrt2_small.mlxfn" in fetched
+  assert not any("checkpoints/" in f for f in fetched)  # No JAX checkpoint needed.

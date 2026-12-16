@@ -4,7 +4,8 @@
 #   ./scripts/run_local.sh            # auto-detects your machine
 #   ./scripts/run_local.sh --mock     # UI only, synthetic audio (any computer)
 #
-# - Apple Silicon Mac (M1 or newer): runs natively on the Mac's GPU with MLX.
+# - Apple Silicon Mac (M1 or newer): runs natively on the Mac's GPU with MLX
+#   (the published .mlxfn model exports; fast to download, load and run).
 #   Needs `uv` (https://docs.astral.sh/uv/, e.g. `brew install uv`) or Python 3.12+.
 # - Linux / Windows (WSL2) with an NVIDIA GPU: builds and runs the same Docker
 #   image as Cloud Run. Needs Docker + the NVIDIA Container Toolkit.
@@ -84,7 +85,7 @@ run_mock() {
 
 run_mlx() {
   say "Apple Silicon detected: running Magenta RealTime 2 on the Mac GPU (MLX)."
-  say "First run installs dependencies and downloads ~1.7 GB of weights for ${MODEL_SIZE}."
+  say "First run installs dependencies and downloads about 1 GB of weights for ${MODEL_SIZE}."
   make_venv .venv-local-mlx "${SERVER_DEPS[@]}" "magenta-rt[mlx]>=3.0.0" "huggingface_hub>=0.27.0"
   open_browser_when_ready
   say "Loading the model (watch progress here or in the browser) -> ${URL}"

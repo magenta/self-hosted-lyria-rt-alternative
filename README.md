@@ -74,18 +74,17 @@ git clone https://github.com/magenta/lyria-rt-migration && cd lyria-rt-migration
 ./scripts/run_local.sh
 ```
 
-The script detects your machine, installs what it needs on first run, downloads the weights (~1.7 GB for `mrt2_small`, cached in `~/Documents/Magenta/lyria_rt_migration`), starts the server and opens http://127.0.0.1:8080.
+The script detects your machine, installs what it needs on first run, downloads the weights (cached in `~/Documents/Magenta/lyria_rt_migration`, about 1 GB for `mrt2_small` on a Mac), starts the server and opens http://127.0.0.1:8080.
 
 | Your computer | What runs | Needs |
 | :--- | :--- | :--- |
-| **Mac with Apple Silicon** (M1 or newer) | MRT2 natively on the Mac's GPU via [MLX](https://github.com/ml-explore/mlx) (8-bit weights) | [`uv`](https://docs.astral.sh/uv/) (`brew install uv`) or Python 3.12+ |
+| **Mac with Apple Silicon** (M1 or newer) | MRT2 natively on the Mac's GPU with [MLX](https://github.com/ml-explore/mlx), using the published `.mlxfn` model exports | [`uv`](https://docs.astral.sh/uv/) (`brew install uv`) or Python 3.12+ |
 | **Linux or Windows (WSL2) with an NVIDIA GPU** | The same Docker image as Cloud Run (JAX + CUDA) | Docker + [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) |
 | Anything else | `./scripts/run_local.sh --mock`: the full UI and all apps with a synthetic synth instead of the model | Python 3.12+ or `uv` |
 
-Options: `MRT_MODEL_SIZE=mrt2_base` (start on the 2.4B model), `MRT_MODELS=mrt2_small` (hide the picker), `PORT=8090`, `NO_BROWSER=1`. `mrt2_base` downloads ~9.8 GB the first time you pick it and needs a fast GPU to keep up in real time.
+Options: `MRT_MODEL_SIZE=mrt2_base` (start on the 2.4B model), `MRT_MODELS=mrt2_small` (hide the picker), `PORT=8090`, `NO_BROWSER=1`. `mrt2_base` downloads the first time you pick it (~2.8 GB on a Mac, ~9.8 GB elsewhere).
 
-> [!NOTE]
-> The Apple Silicon path uses `magenta-rt`'s MLX backend and could not be tested end to end before release; the NVIDIA path is the same image that is verified on Cloud Run. Please file an issue if either misbehaves on your machine.
+On an M3 Max, `mrt2_small` takes 11 ms and `mrt2_base` 25 ms to generate each 40 ms frame (both comfortably real time), and each loads in about a second. `MRT_MLX_MODE=python` builds the model from the JAX checkpoint instead (larger download, slower to load and run). The NVIDIA path is the same image that is verified on Cloud Run.
 
 ---
 

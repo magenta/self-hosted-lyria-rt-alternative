@@ -701,12 +701,71 @@ def _mlx_available() -> bool:
   return importlib.util.find_spec("mlx") is not None
 
 
-class MRT2MlxEngine(BaseStreamingEngine):
-  """Magenta RealTime 2 on Apple Silicon: MLX on the Metal GPU, 8-bit weights.
+MLX_MODES = ("auto", "mlxfn", "python")
 
-  Uses `magenta_rt.mlx.system.MagentaRTSystem` (same checkpoints as JAX). MLX
-  arrays are bound to the thread that created them, so every MLX call runs on
-  one dedicated worker thread.
+
+def resolve_mlx_mode() -> str:
+  """MRT_MLX_MODE: "mlxfn" (exported graph), "python" (MLX model), or "auto"."""
+  mode = os.environ.get("MRT_MLX_MODE", "auto").strip().lower()
+  if mode not in MLX_MODES:
+    raise ValueError(f"Invalid MRT_MLX_MODE={mode!r}. Expected one of {MLX_MODES}.")
+  return mode
+
+
+def mlxfn_files(model_size: str) -> tuple[str, str]:
+  """Published `.mlxfn` export of `model_size` (paths relative to assets_root)."""
+  return (
+      f"models/{model_size}/{model_size}.mlxfn",
+      f"models/{model_size}/{model_size}_state.safetensors",
+  )
+
+
+def ensure_mlxfn_assets(assets_root: Any, model_size: str) -> None:
+  """MusicCoCa text assets + the exported `.mlxfn` model (no JAX checkpoint).
+
+  The exports are what the Magenta RT apps use on Apple Silicon: a compiled
+  MLX graph with the weights baked in, smaller to download (~0.46 GB for
+  mrt2_small, ~2.8 GB for mrt2_base) and faster to load and run.
+  """
+  from app import assets  # pylint: disable=import-outside-toplevel
+
+  for rel_path in (*assets._MUSICCOCA_FILES, *mlxfn_files(model_size)):  # pylint: disable=protected-access
+    dest = assets._safe_dest(assets_root, rel_path)  # pylint: disable=protected-access
+    if dest.exists() and dest.stat().st_size > 0:
+      continue
+    assets._download_gcs_file(rel_path, dest)  # pylint: disable=protected-access
+
+
+_MLX_WORKER: concurrent.futures.ThreadPoolExecutor | None = None
+_MLX_WORKER_LOCK = threading.Lock()
+
+
+def _mlx_worker() -> concurrent.futures.ThreadPoolExecutor:
+  """The one thread that runs all MLX work in this process.
+
+  MLX streams are thread-local and exported `.mlxfn` graphs reference the
+  stream they were imported on, so every model must load and run on the
+  thread that first initialized MLX.
+  """
+  global _MLX_WORKER
+  with _MLX_WORKER_LOCK:
+    if _MLX_WORKER is None:
+      _MLX_WORKER = concurrent.futures.ThreadPoolExecutor(
+          max_workers=1, thread_name_prefix="mlx"
+      )
+    return _MLX_WORKER
+
+
+class MRT2MlxEngine(BaseStreamingEngine):
+  """Magenta RealTime 2 on Apple Silicon (MLX on the Metal GPU).
+
+  By default runs the published `.mlxfn` export (`MagentaRTSystemStdMlxfn`):
+  on an M3 Max that is 11 ms/frame for mrt2_small and 25 ms/frame for
+  mrt2_base, loads in about a second, and downloads far less than the JAX
+  checkpoints. Falls back to building the model in Python from the JAX
+  checkpoint (`MagentaRTSystem`, 8-bit) if the export is unavailable;
+  MRT_MLX_MODE=python forces that path. MLX streams are bound to the thread
+  that created them, so all MLX work runs on one shared worker thread.
   """
 
   def __init__(
@@ -719,21 +778,26 @@ class MRT2MlxEngine(BaseStreamingEngine):
     super().__init__(config, model_size)
     self._status_callback = status_callback
     os.environ["MAGENTA_HOME"] = str(config.magenta_home)
-    self._report(f"Fetching {self.model_size} + MusicCoCa weights")
-    ensure_mrt2_assets(
-        assets_root=config.assets_root,
-        model_size=self.model_size,
-        source=config.download_source,
-    )
+    self._mode = resolve_mlx_mode()
+    if self._mode != "python":
+      try:
+        self._report(f"Fetching {self.model_size} (.mlxfn) + MusicCoCa weights")
+        ensure_mlxfn_assets(config.assets_root, self.model_size)
+      except Exception:  # pylint: disable=broad-exception-caught
+        if self._mode == "mlxfn":
+          raise
+        logger.warning("No .mlxfn export for %s; building the MLX model in Python",
+                       self.model_size, exc_info=True)
+        self._mode = "python"
+    if self._mode == "python":
+      self._fetch_checkpoint()
     if style_encoder is None:
       self._report("Loading MusicCoCa text encoder")
       style_encoder = StyleEncoder(
           config.assets_root / "resources" / "musiccoca", config.use_mapper
       )
     self.style_encoder = style_encoder
-    self._worker = concurrent.futures.ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix=f"mlx-{self.model_size}"
-    )
+    self._worker = _mlx_worker()
     self._worker.submit(self._load).result()
     self._report("ready")
 
@@ -745,38 +809,67 @@ class MRT2MlxEngine(BaseStreamingEngine):
       except Exception:  # pylint: disable=broad-exception-caught
         logger.debug("status_callback failed", exc_info=True)
 
+  def _fetch_checkpoint(self) -> None:
+    self._report(f"Fetching {self.model_size} + MusicCoCa weights")
+    ensure_mrt2_assets(
+        assets_root=self.config.assets_root,
+        model_size=self.model_size,
+        source=self.config.download_source,
+    )
+
   def _load(self) -> None:
     self._report("Importing MLX / Magenta RT")
     import mlx.core as mx  # pylint: disable=import-outside-toplevel
     from magenta_rt import paths as mrt_paths  # pylint: disable=import-outside-toplevel
     from magenta_rt.config import MUSICCOCA  # pylint: disable=import-outside-toplevel
-    from magenta_rt.mlx.system import MagentaRTSystem  # pylint: disable=import-outside-toplevel
+    from magenta_rt.mlx import system as mlx_system  # pylint: disable=import-outside-toplevel
 
     mrt_paths.set_magenta_home(self.config.assets_root)
-    bits = int(os.environ.get("MRT_MLX_BITS", "8") or 0)
-    self.device_name = f"Apple GPU (MLX {getattr(mx, '__version__', '')})".replace(" )", ")")
-    self.compute_dtype_name = f"int{bits}" if bits else "float"
+    mlx_version = getattr(mx, "__version__", "")
     self._musiccoca_key = MUSICCOCA.key
+    cfg_scales = {
+        "musiccoca": self.config.cfg_musiccoca,
+        "notes": self.config.cfg_notes,
+        "drums": self.config.cfg_drums,
+    }
 
     self._report(f"Loading {self.model_size} onto the Apple GPU")
     t0 = time.perf_counter()
-    self._system = MagentaRTSystem(
-        size=self.model_size,
-        style_model=self.style_encoder.music_coca,
-        temperature=self.config.temperature,
-        top_k=self.config.top_k,
-        cfg_scales={
-            "musiccoca": self.config.cfg_musiccoca,
-            "notes": self.config.cfg_notes,
-            "drums": self.config.cfg_drums,
-        },
-        bits=bits or None,
-    )
-    logger.info("Loaded %s with MLX in %.1fs", self.model_size, time.perf_counter() - t0)
-    self._token_counts = {
-        c.key: c.rvq_truncation_level
-        for c in self._system._model.input_configs  # pylint: disable=protected-access
-    }
+    if self._mode != "python":
+      try:
+        self._system = mlx_system.MagentaRTSystemStdMlxfn(
+            size=self.model_size,
+            style_model=self.style_encoder.music_coca,
+            temperature=self.config.temperature,
+            top_k=self.config.top_k,
+            cfg_scales=cfg_scales,
+        )
+        input_configs = self._system.input_configs
+        self.device_name = f"Apple GPU (MLX {mlx_version}, .mlxfn)"
+        self.compute_dtype_name = "exported"
+      except Exception:  # pylint: disable=broad-exception-caught
+        if self._mode == "mlxfn":
+          raise
+        logger.warning("Could not load the .mlxfn export; building the MLX model in Python",
+                       exc_info=True)
+        self._mode = "python"
+        self._fetch_checkpoint()
+    if self._mode == "python":
+      bits = int(os.environ.get("MRT_MLX_BITS", "8") or 0)
+      self._system = mlx_system.MagentaRTSystem(
+          size=self.model_size,
+          style_model=self.style_encoder.music_coca,
+          temperature=self.config.temperature,
+          top_k=self.config.top_k,
+          cfg_scales=cfg_scales,
+          bits=bits or None,
+      )
+      input_configs = self._system._model.input_configs  # pylint: disable=protected-access
+      self.device_name = f"Apple GPU (MLX {mlx_version})"
+      self.compute_dtype_name = f"int{bits}" if bits else "float"
+    logger.info("Loaded %s (%s) in %.1fs", self.model_size, self.device_name,
+                time.perf_counter() - t0)
+    self._token_counts = {c.key: c.rvq_truncation_level for c in input_configs}
 
     self._report("Warming up")
     warm_cond = self.style_encoder.encode([WeightedPrompt("ambient synth pads", 1.0)])
