@@ -12,11 +12,11 @@ Your server also hosts the Lyria RealTime demo apps (PromptDJ, PromptDJ MIDI, Pr
 
 You need a Google Cloud project with billing enabled. Click the button, or run the commands yourself from any machine with `gcloud`:
 
-[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https://github.com/magenta/lyria-rt-migration&cloudshell_tutorial=deploy/cloudrun/cloudshell_tutorial.md&show=terminal)
+[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https://github.com/magenta/self-hosted-lyria-rt&cloudshell_tutorial=deploy/cloudrun/cloudshell_tutorial.md&show=terminal)
 
 ```bash
-git clone https://github.com/magenta/lyria-rt-migration
-cd lyria-rt-migration
+git clone https://github.com/magenta/self-hosted-lyria-rt
+cd self-hosted-lyria-rt
 GCP_PROJECT=your-project-id ./deploy/cloudrun/deploy.sh
 ```
 
@@ -25,12 +25,12 @@ This deploys the server to Cloud Run on one NVIDIA L4 GPU and prints its URL, e.
 ### On your own computer
 
 ```bash
-git clone https://github.com/magenta/lyria-rt-migration
-cd lyria-rt-migration
+git clone https://github.com/magenta/self-hosted-lyria-rt
+cd self-hosted-lyria-rt
 ./scripts/run_local.sh
 ```
 
-The server runs at `http://127.0.0.1:8080`. The script sets everything up on first run and downloads the weights to `~/Documents/Magenta/lyria_rt_migration`.
+The server runs at `http://127.0.0.1:8080`. The script sets everything up on first run and downloads the weights to `~/Documents/Magenta/self_hosted_lyria_rt`.
 
 | Your computer | What runs | You need |
 | :--- | :--- | :--- |
