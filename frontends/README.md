@@ -57,11 +57,12 @@ APP=promptdj npm run dev           # http://localhost:5173/apps/promptdj/
 
 ## Porting your own Lyria RealTime app
 
-Any app that uses `ai.live.music.connect()` from `@google/genai` in the browser
-can run here: copy `shared/genaiProxy.ts` into it (or alias `@google/genai` to
-it as `apps.config.mjs` does), build it, and serve it from this server (drop
-the build into `app/static/apps/<name>/`). Server-side apps can open the same
-`/api/live-ws` WebSocket and speak the protocol documented in
-`app/lyria_compat.py`.
+Apps built on the official Gemini SDK need no shim: the server also speaks the
+Gemini API's own Lyria RealTime protocol, so pointing the SDK's base URL at it
+is enough (see "Moving your own Lyria RealTime app" in the main README).
+
+Browser apps exported from AI Studio use `genaiProxy.ts` instead: build them
+and serve them from this server (drop the build into `app/static/apps/<name>/`),
+or alias `@google/genai` to `shared/genaiProxy.ts` as `apps.config.mjs` does.
 
 All apps are licensed under Apache 2.0 (see the license headers).

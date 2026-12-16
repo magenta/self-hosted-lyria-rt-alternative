@@ -66,12 +66,38 @@ After you've been away, the first visit takes about a minute while the GPU start
 
 ## Moving your own Lyria RealTime app
 
-PromptDJ, Prompt DJ Kaoss and Lyria Snake are the original AI Studio apps with no code changes (PromptDJ MIDI is a re-creation). AI Studio apps talk to Lyria RealTime through `genaiProxy.ts`, a stand-in for `@google/genai` that sends `ai.live.music.connect()` sessions over a WebSocket to `/api/live-ws`. This server speaks that protocol, so:
+The server speaks the Lyria RealTime API itself (the Gemini API's `BidiGenerateMusic` WebSocket, at the same path), so an app built on the official Gemini SDK only needs a new base URL:
 
-- **An AI Studio app:** build it and serve it from this server (put the build in `app/static/apps/<name>/`).
-- **Another browser app using `@google/genai`:** use the same shim in place of the SDK.
+```js
+// JavaScript: @google/genai
+const ai = new GoogleGenAI({
+  apiKey: 'unused',  // or your server's APP_ACCESS_TOKEN
+  apiVersion: 'v1alpha',
+  httpOptions: { baseUrl: 'https://YOUR-SERVER' },
+});
+const session = await ai.live.music.connect({ model: 'models/lyria-realtime-exp', callbacks });
+```
 
-[`frontends/README.md`](frontends/README.md) shows how. Weighted prompts, play, pause, stop and reset work as they did with Lyria. `temperature`, `topK` and `guidance` carry over. `bpm`, `density`, `brightness`, `scale`, the mute options, `seed` and `musicGenerationMode` are ignored because MRT2 has no equivalent yet.
+```python
+# Python: google-genai
+client = genai.Client(
+    api_key="unused",  # or your server's APP_ACCESS_TOKEN
+    http_options={"api_version": "v1alpha", "base_url": "https://YOUR-SERVER"},
+)
+async with client.aio.live.music.connect(model="models/lyria-realtime-exp") as session:
+    ...
+```
+
+Everything else stays the same: weighted prompts, the music generation config, play, pause, stop and reset context, and audio arrives as 48 kHz stereo 16-bit PCM chunks.
+
+- **SDK version:** both SDKs dropped live music in version 3.10, after the shutdown. Keep the version your app already uses, or pin one up to 3.9 (`npm install @google/genai@3.9`, `pip install "google-genai<3.10"`).
+- **Models:** `models/lyria-realtime-exp` plays the server's default model; `models/mrt2_small` and `models/mrt2_base` pick one.
+- **Settings:** `temperature`, `topK` and `guidance` carry over. `bpm`, `density`, `brightness`, `scale`, the mute options, `seed` and `musicGenerationMode` are ignored because MRT2 has no equivalent yet. There's no prompt filtering.
+- **Errors** close the connection, as with the Gemini API: code 1013 when someone else is already playing, 1008 for a wrong API key or unknown model.
+- **Without an SDK:** open a WebSocket to `wss://YOUR-SERVER/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateMusic` and send the same JSON messages (`setup`, `clientContent`, `musicGenerationConfig`, `playbackControl`).
+- **AI Studio apps** reach Lyria through `genaiProxy.ts`, which this server also speaks: build the app and serve it from here (put the build in `app/static/apps/<name>/`). That's how PromptDJ, Prompt DJ Kaoss and Lyria Snake run unchanged; see [`frontends/README.md`](frontends/README.md).
+
+Check a server with the official Python SDK: `python3 scripts/test_genai_sdk.py --url https://YOUR-SERVER`.
 
 ## Deploy options
 
@@ -81,7 +107,7 @@ Set these in front of `deploy.sh`, e.g. `ACCESS_MODE=iap ./deploy/cloudrun/deplo
 | :--- | :--- |
 | `ACCESS_MODE=iap` | Require Google sign-in. Grant access with `IAP_MEMBERS="user:a@example.com,group:b@example.com"` (defaults to you). Use this if your organization doesn't allow public services. |
 | `ACCESS_MODE=private` | Only people with IAM access, through `gcloud run services proxy`. |
-| `APP_ACCESS_TOKEN=...` | Require a shared password in the app. |
+| `APP_ACCESS_TOKEN=...` | Require a shared password in the apps; API clients pass it as their API key. |
 | `MRT_MODELS=mrt2_small` | Offer only the small model (a ~10 GB smaller image). |
 | `MRT_MODEL_SIZE=mrt2_base` | Start on the big model (uses a larger 8 vCPU / 32 GiB instance). |
 | `MAX_CONCURRENT_STREAMS=3` | Let up to 3 people play at once on one GPU (fine with `mrt2_small`). |

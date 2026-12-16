@@ -1,13 +1,22 @@
 """Lyria RealTime API compatibility: run apps built for Lyria RealTime on MRT2.
 
-Two WebSocket protocols are served. Both carry the Lyria RealTime `live.music`
-session API (setWeightedPrompts, setMusicGenerationConfig, play, pause, stop,
-resetContext) and stream 48 kHz stereo 16-bit PCM, base64-encoded, like Lyria:
+Three WebSocket protocols are served. All carry the Lyria RealTime `live.music`
+session API (weighted prompts, music generation config, play, pause, stop,
+reset context) and stream 48 kHz stereo 16-bit PCM, base64-encoded, like Lyria:
 
+* `/ws/google.ai.generativelanguage.{version}.GenerativeService.BidiGenerateMusic`:
+  the Gemini API's own Lyria RealTime protocol at the same path as on
+  generativelanguage.googleapis.com. The official SDKs (`@google/genai` and
+  `google-genai` up to 3.9) connect to it when their base URL points at this
+  server, so existing apps only change that URL (and their API key).
 * `/api/live-ws`: the protocol of AI Studio's `genaiProxy.ts`, the drop-in
   `@google/genai` shim used by apps exported from AI Studio Build (PromptDJ,
   Prompt DJ Kaoss, ...). Those apps run against this server unchanged.
 * `/ws/music`: the simpler protocol of the Lyria Snake demo's own server.
+
+Model names: `models/lyria-realtime-exp` (or any `lyria*` name) streams on the
+server's default MRT2 model; `models/mrt2_small` and `models/mrt2_base` pick
+one explicitly.
 
 Lyria `musicGenerationConfig` maps onto MRT2 where an equivalent exists:
 temperature, topK and guidance (style CFG). bpm, density, brightness, scale,
@@ -42,6 +51,8 @@ from app.streaming import (
 logger = logging.getLogger(__name__)
 
 AUDIO_MIME = "audio/pcm;rate=48000;channels=2"
+# Linear 16-bit PCM, as the Gemini API labeled Lyria RealTime audio chunks.
+GEMINI_AUDIO_MIME = "audio/l16;rate=48000;channels=2"
 # Lyria apps keep their own ~1.5-2 s playback buffer, so the server only needs
 # a small lead of its own (more would just add knob-to-ear latency).
 LYRIA_LEAD_MS = 400
@@ -54,15 +65,61 @@ UNSUPPORTED_CONFIG_KEYS = (
 _UNSET = (None, False, "", "SCALE_UNSPECIFIED", "MUSIC_GENERATION_MODE_UNSPECIFIED")
 
 BUSY_MESSAGE = (
-    "This Magenta RealTime server is already streaming to another listener "
-    "(MAX_CONCURRENT_STREAMS reached). Try again when they stop."
+    "This server is already streaming to another listener "
+    "(MAX_CONCURRENT_STREAMS). Try again when they stop."
 )
+# WebSocket close codes, following the Gemini API's use of them.
+CLOSE_UNSUPPORTED = 1003
+CLOSE_INVALID_ARGUMENT = 1007
+CLOSE_POLICY = 1008  # Bad API key, unknown model.
+CLOSE_INTERNAL = 1011
+CLOSE_TRY_AGAIN_LATER = 1013  # Busy.
 
 
 def _number(value: Any) -> float | None:
   if isinstance(value, bool) or not isinstance(value, (int, float)):
     return None
   return float(value) if math.isfinite(value) else None
+
+
+def _camel(key: str) -> str:
+  head, *rest = key.split("_")
+  return head + "".join(part[:1].upper() + part[1:] for part in rest)
+
+
+def camelize(value: Any) -> Any:
+  """Accept snake_case JSON field names too (Google APIs accept both)."""
+  if isinstance(value, dict):
+    return {_camel(k) if isinstance(k, str) else k: camelize(v) for k, v in value.items()}
+  if isinstance(value, list):
+    return [camelize(v) for v in value]
+  return value
+
+
+def _close_reason(text: str) -> str:
+  """WebSocket close reasons are limited to 123 bytes of UTF-8."""
+  data = text.encode("utf-8")[:123]
+  return data.decode("utf-8", errors="ignore")
+
+
+def resolve_model(name: Any, available: tuple[str, ...]) -> tuple[str, str | None]:
+  """Map a requested model name to an MRT2 model ("" = the server's choice).
+
+  Returns (model, error message).
+  """
+  if not isinstance(name, str) or not name.strip():
+    return "", None
+  short = name.strip().split("/")[-1]
+  if short.startswith("lyria"):
+    return "", None  # e.g. models/lyria-realtime-exp: stream on the default model.
+  if short in available:
+    return short, None
+  if short in ("mrt2_small", "mrt2_base"):
+    return "", f"models/{short} is not enabled on this server (see MRT_MODELS)."
+  return "", (
+      f"Model {name} is not found. Use models/lyria-realtime-exp, "
+      f"{', '.join('models/' + m for m in available)}."
+  )
 
 
 def _is_disconnect(exc: BaseException) -> bool:
@@ -80,6 +137,7 @@ def map_generation_config(raw: Any) -> tuple[dict[str, Any], list[str]]:
   """
   if not isinstance(raw, dict):
     return {}, []
+  raw = camelize(raw)
   sampling: dict[str, Any] = {}
   if (temperature := _number(raw.get("temperature"))) is not None:
     sampling["temperature"] = min(max(temperature, 0.05), 3.0)
@@ -119,6 +177,56 @@ def clean_weighted_prompts(raw: Any) -> list[WeightedPrompt] | None:
     return None
 
 
+class GeminiMusicProtocol:
+  """The Gemini API's Lyria RealTime protocol (BidiGenerateMusic).
+
+  Client messages: {"setup": {"model"}}, {"clientContent": {"weightedPrompts"}},
+  {"musicGenerationConfig": {...}}, {"playbackControl": "PLAY" | "PAUSE" |
+  "STOP" | "RESET_CONTEXT"}. Server messages: {"setupComplete": {}} and
+  {"serverContent": {"audioChunks": [{"data", "mimeType"}]}}. Like the Gemini
+  API there is no in-band error message: errors close the socket with a code
+  and reason, which the SDKs raise as errors.
+  """
+
+  needs_connect = True
+
+  def parse(self, msg: dict[str, Any]) -> tuple[str, Any]:
+    msg = camelize(msg)
+    if "setup" in msg:
+      setup = msg["setup"] if isinstance(msg["setup"], dict) else {}
+      return "connect", setup.get("model")
+    if "clientContent" in msg:
+      content = msg["clientContent"] if isinstance(msg["clientContent"], dict) else {}
+      return "prompts", content.get("weightedPrompts")
+    if "musicGenerationConfig" in msg:
+      return "config", msg["musicGenerationConfig"] or {}
+    if "playbackControl" in msg:
+      control = str(msg["playbackControl"]).upper()
+      return {
+          "PLAY": "play", "PAUSE": "pause", "STOP": "stop",
+          "RESET_CONTEXT": "resetContext",
+      }.get(control, "unknown"), control
+    return "unknown", None
+
+  def ready(self) -> list[dict[str, Any]]:
+    return [{"setupComplete": {}}]
+
+  def audio(self, b64: str) -> dict[str, Any]:
+    return {"serverContent": {"audioChunks": [{"data": b64, "mimeType": GEMINI_AUDIO_MIME}]}}
+
+  def warning(self, text: str) -> dict[str, Any] | None:
+    del text  # The protocol has no warning message (the SDKs reject unknown fields).
+    return None
+
+  def error(self, text: str) -> dict[str, Any] | None:
+    del text  # Errors close the socket instead (see `fail`).
+    return None
+
+  def idle(self, text: str) -> list[dict[str, Any]]:
+    del text  # The close reason explains it.
+    return []
+
+
 class GenaiProxyProtocol:
   """AI Studio `genaiProxy.ts` protocol (`/api/live-ws`)."""
 
@@ -128,7 +236,7 @@ class GenaiProxyProtocol:
     kind = msg.get("type")
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
     if kind == "connect_music":
-      return "connect", None
+      return "connect", msg.get("model")
     if kind == "connect":
       return "unsupported", (
           "This server hosts Lyria RealTime music sessions "
@@ -212,9 +320,24 @@ class LyriaContext:
   model_for: Callable[[str], str | None]
 
 
-async def serve_lyria_session(
-    websocket: WebSocket, protocol: GenaiProxyProtocol | MusicWsProtocol, ctx: LyriaContext
+Protocol = GeminiMusicProtocol | GenaiProxyProtocol | MusicWsProtocol
+
+
+async def fail(
+    websocket: WebSocket, protocol: Protocol, code: int, text: str, *, fatal: bool
 ) -> None:
+  """Report an error the protocol's way (in-band message and/or close frame).
+
+  Protocols without an in-band error message (the Gemini API's) always close.
+  """
+  msg = protocol.error(text)
+  if msg is not None:
+    await websocket.send_json(msg)
+  if fatal or msg is None:
+    await websocket.close(code=code, reason=_close_reason(text))
+
+
+async def serve_lyria_session(websocket: WebSocket, protocol: Protocol, ctx: LyriaContext) -> None:
   """Run one Lyria RealTime-style music session over `websocket`."""
   if not await ctx.admit(websocket):
     return
@@ -223,19 +346,26 @@ async def serve_lyria_session(
   client = ctx.client_of(websocket)
 
   if not ctx.authorized(websocket):
-    await websocket.send_json(protocol.error("Unauthorized"))
-    await websocket.close(code=1008, reason="Unauthorized")
+    await fail(websocket, protocol, CLOSE_POLICY,
+               "API key not valid. Pass this server's APP_ACCESS_TOKEN as the API key.",
+               fatal=True)
     return
 
+  requested = ""
   try:
     if protocol.needs_connect:
       raw = await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
       msg = json.loads(raw)
       cmd, arg = protocol.parse(msg if isinstance(msg, dict) else {})
       if cmd != "connect":
-        reason = arg if cmd == "unsupported" else "Expected connect_music first."
-        await websocket.send_json(protocol.error(reason))
-        await websocket.close(code=1003, reason="Unsupported")
+        reason = arg if cmd == "unsupported" else (
+            "The first message must set up the session (setup / connect_music)."
+        )
+        await fail(websocket, protocol, CLOSE_UNSUPPORTED, reason, fatal=True)
+        return
+      requested, error = resolve_model(arg, registry.models)
+      if error:
+        await fail(websocket, protocol, CLOSE_POLICY, error, fatal=True)
         return
 
     # Cold start: hold the session open until the default model is ready (the
@@ -243,8 +373,8 @@ async def serve_lyria_session(
     while registry.default_engine is None:
       info = registry.info(registry.default_model)
       if info["error"]:
-        await websocket.send_json(protocol.error(f"Model failed to load: {info['error']}"))
-        await websocket.close(code=1011, reason="Model failed to load")
+        await fail(websocket, protocol, CLOSE_INTERNAL,
+                   f"Model failed to load: {info['error']}", fatal=True)
         return
       await asyncio.sleep(0.5)
   except (WebSocketDisconnect, asyncio.TimeoutError, json.JSONDecodeError, RuntimeError):
@@ -257,7 +387,9 @@ async def serve_lyria_session(
   eng = registry.default_engine
   loop = asyncio.get_running_loop()
   ctl = StreamControl(model=registry.default_model)
-  wanted = ctx.model_for(client) or ""
+  # An explicit model in the setup message wins; otherwise this browser's pick
+  # in the app bar (if any), otherwise the server's default model.
+  wanted = requested or ctx.model_for(client) or ""
   if wanted and wanted != registry.default_model and registry.ensure_loading(wanted):
     ctl.model = wanted  # Streams on the default model until this one is loaded.
   holder = StreamHolder(client=client, kind="lyria", ctl=ctl)
@@ -284,12 +416,16 @@ async def serve_lyria_session(
       if idle_expired() and not stop_event.is_set():
         minutes = max(1, round(idle_s / 60.0))
         logger.info("Closing Lyria session paused for %.0fs", ctl.paused_for())
-        for msg in protocol.idle(
+        text = (
             f"Paused for {minutes} min, so the server released the GPU to save "
             "money. Reload the page to play again."
-        ):
+        )
+        for msg in protocol.idle(text):
           await websocket.send_json(msg)
-        await websocket.close(code=IDLE_CLOSE_CODE, reason="Idle")
+        reason = "Idle" if not isinstance(protocol, GeminiMusicProtocol) else (
+            f"Paused for {minutes} min; reconnect to play again."
+        )
+        await websocket.close(code=IDLE_CLOSE_CODE, reason=reason)
     except (asyncio.CancelledError, WebSocketDisconnect):
       return
     except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -297,7 +433,7 @@ async def serve_lyria_session(
         return
       logger.exception("Error inside Lyria-compatible generation loop")
       try:
-        await websocket.send_json(protocol.error("Streaming generation error"))
+        await fail(websocket, protocol, CLOSE_INTERNAL, "Streaming generation error", fatal=False)
       except Exception:  # pylint: disable=broad-exception-caught
         pass
 
@@ -339,7 +475,7 @@ async def serve_lyria_session(
         if slots.acquire(holder):
           ctl.set_playing(True)
         else:
-          await websocket.send_json(protocol.error(BUSY_MESSAGE))
+          await fail(websocket, protocol, CLOSE_TRY_AGAIN_LATER, BUSY_MESSAGE, fatal=False)
       elif cmd in ("pause", "stop"):
         ctl.set_playing(False)
         slots.release(holder)

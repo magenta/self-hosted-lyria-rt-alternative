@@ -29,6 +29,7 @@ from app.config import ServerConfig, VALID_MODEL_SIZES
 from app.engine import FRAME_MS, BaseStreamingEngine, WeightedPrompt, sanitize_prompts
 from app.lyria_compat import (
     BUSY_MESSAGE,
+    GeminiMusicProtocol,
     GenaiProxyProtocol,
     LyriaContext,
     MusicWsProtocol,
@@ -100,6 +101,25 @@ def _tokens_match(expected: str, provided: str | None) -> bool:
   return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
 
 
+class CollapseSlashesMiddleware:
+  """Treat `//ws/...` like `/ws/...`.
+
+  The Gemini JS SDK joins its base URL and path with a doubled slash (Google's
+  servers accept that), so SDK clients pointed at this server send `//ws/...`.
+  """
+
+  def __init__(self, app):
+    self.app = app
+
+  async def __call__(self, scope, receive, send):
+    if scope["type"] in ("http", "websocket") and "//" in scope.get("path", ""):
+      scope = dict(scope)
+      scope["path"] = re.sub(r"/{2,}", "/", scope["path"])
+      if isinstance(scope.get("raw_path"), bytes):
+        scope["raw_path"] = re.sub(rb"/{2,}", b"/", scope["raw_path"])
+    await self.app(scope, receive, send)
+
+
 def client_identity(conn: HTTPConnection) -> str:
   """Stable per-browser key (cookie, else IP + user agent) for stream handover."""
   cid = conn.cookies.get(CLIENT_COOKIE, "")
@@ -160,6 +180,7 @@ def create_app(
       openapi_url=None,
       lifespan=lifespan,
   )
+  app.add_middleware(CollapseSlashesMiddleware)
   app.state.registry = registry  # For introspection (tests, debugging).
   app.state.slots = slots
 
@@ -339,11 +360,21 @@ def create_app(
     return True
 
   def _ws_authorized(websocket: WebSocket) -> bool:
+    """APP_ACCESS_TOKEN works as the "API key" of the Lyria-compatible APIs.
+
+    Accepted where the Gemini SDKs send their API key (`?key=` from JS,
+    `x-goog-api-key` from Python) plus bearer tokens and the app cookie.
+    """
     if cfg.access_token is None:
       return True
-    token = _extract_bearer(websocket.headers.get("authorization"))
-    token = token or websocket.cookies.get(TOKEN_COOKIE)
-    return _tokens_match(cfg.access_token, token)
+    candidates = (
+        _extract_bearer(websocket.headers.get("authorization")),
+        websocket.headers.get("x-goog-api-key"),
+        websocket.query_params.get("key"),
+        websocket.query_params.get("access_token"),
+        websocket.cookies.get(TOKEN_COOKIE),
+    )
+    return any(_tokens_match(cfg.access_token, token) for token in candidates if token)
 
   lyria_ctx = LyriaContext(
       cfg=cfg,
@@ -355,6 +386,23 @@ def create_app(
       client_of=client_identity,
       model_for=client_models.get,
   )
+
+  @app.websocket("/ws/google.ai.generativelanguage.{version}.GenerativeService.{method}")
+  async def lyria_gemini_api(websocket: WebSocket, version: str, method: str):
+    """The Gemini API's Lyria RealTime endpoint (BidiGenerateMusic).
+
+    Same path as on generativelanguage.googleapis.com, so the official SDKs
+    work with their base URL set to this server.
+    """
+    del version  # v1alpha (what Lyria RealTime used), v1beta, v1: all the same here.
+    if method not in ("BidiGenerateMusic", "BidiGenerateMusicConstrained"):
+      if await _admit_ws(websocket):
+        await websocket.accept()
+        await websocket.close(
+            code=1008, reason=f"{method} is not served here; this server hosts BidiGenerateMusic."[:123]
+        )
+      return
+    await serve_lyria_session(websocket, GeminiMusicProtocol(), lyria_ctx)
 
   @app.websocket("/api/live-ws")
   async def lyria_genai_proxy(websocket: WebSocket):

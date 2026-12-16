@@ -318,3 +318,127 @@ def test_browser_cookie_and_app_csp():
       assert page.status_code == 200 and "/static/switcher.js" in page.text
       csp = page.headers["Content-Security-Policy"]
       assert "script-src 'self';" in csp and "style-src 'self' 'unsafe-inline'" in csp
+
+
+# ---------------------------------------------------------------------------
+# Gemini API protocol (BidiGenerateMusic), as spoken by the official SDKs.
+# ---------------------------------------------------------------------------
+
+GEMINI_PATH = "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateMusic"
+
+
+def gemini_audio(msg: dict[str, Any]) -> bytes | None:
+  chunks = msg.get("serverContent", {}).get("audioChunks")
+  if not chunks:
+    return None
+  assert chunks[0]["mimeType"] == "audio/l16;rate=48000;channels=2"
+  return base64.b64decode(chunks[0]["data"])
+
+
+async def gemini_connect(host, model="models/lyria-realtime-exp", query="?key=unused",
+                         headers=None, slashes="//"):
+  # The JS SDK really does send `//ws/...` when its base URL is a bare origin.
+  ws = await websockets.connect(f"ws://{host}{slashes}{GEMINI_PATH[1:]}{query}",
+                                additional_headers=headers)
+  await ws.send(json.dumps({"setup": {"model": model}}))
+  return ws
+
+
+def test_gemini_api_protocol_streams_like_lyria():
+  async def run(host, eng):
+    ws = await gemini_connect(host)
+    assert (await recv_json(ws)) == {"setupComplete": {}}
+    await ws.send(json.dumps({"clientContent": {"weightedPrompts": PROMPTS}}))
+    await ws.send(json.dumps({"music_generation_config": {"temperature": 1.1, "top_k": 50, "bpm": 120}}))
+    await ws.send(json.dumps({"playbackControl": "PLAY"}))
+    audio = []
+    while len(audio) < 3:
+      msg = await recv_json(ws)
+      assert set(msg) <= {"serverContent"}, msg  # No fields the SDKs don't know.
+      if (pcm := gemini_audio(msg)) is not None:
+        audio.append(pcm)
+    assert all(len(pcm) == CHUNK_BYTES for pcm in audio)
+    assert eng.last_sampling == {"temperature": 1.1, "top_k": 50}
+    await ws.send(json.dumps({"playbackControl": "PAUSE"}))
+    await count_audio(ws, 0.5, gemini_audio)
+    assert await count_audio(ws, 0.6, gemini_audio) == 0
+    await ws.send(json.dumps({"playbackControl": "RESET_CONTEXT"}))
+    await ws.send(json.dumps({"playbackControl": "PLAY"}))
+    assert await count_audio(ws, 1.0, gemini_audio) > 0
+    await ws.close()
+
+  with live_server() as (host, eng, _):
+    asyncio.run(run(host, eng))
+
+
+def test_gemini_api_model_names():
+  async def run(host, app):
+    ws = await gemini_connect(host, model="models/mrt2_base", headers=cookie("browser-gem-aaaaaaaa"))
+    assert (await recv_json(ws)) == {"setupComplete": {}}
+    (session,) = app.state.slots.sessions("c:browser-gem-aaaaaaaa", kind="lyria")
+    assert session.ctl.model == "mrt2_base"
+    await ws.close()
+
+    for model, reason in (("models/gemini-2.5-flash", "not found"), ("models/mrt2_large", "not found")):
+      bad = await gemini_connect(host, model=model)
+      with pytest.raises(websockets.ConnectionClosed):
+        await asyncio.wait_for(bad.recv(), 5)
+      assert bad.close_code == 1008 and reason in bad.close_reason
+
+  with live_server(models=("mrt2_small", "mrt2_base")) as (host, _, app):
+    asyncio.run(run(host, app))
+
+
+def test_gemini_api_errors_close_the_socket():
+  async def run(host):
+    # Not a music session.
+    other = await websockets.connect(
+        f"ws://{host}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+    with pytest.raises(websockets.ConnectionClosed):
+      await asyncio.wait_for(other.recv(), 5)
+    assert other.close_code == 1008 and "BidiGenerateMusic" in other.close_reason
+    # First message must be setup.
+    ws = await websockets.connect(f"ws://{host}{GEMINI_PATH}")
+    await ws.send(json.dumps({"playbackControl": "PLAY"}))
+    with pytest.raises(websockets.ConnectionClosed):
+      await asyncio.wait_for(ws.recv(), 5)
+    assert ws.close_code == 1003
+
+  with live_server() as (host, _, _):
+    asyncio.run(run(host))
+
+
+def test_gemini_api_busy_closes_with_try_again_later():
+  async def run(host):
+    a = await gemini_connect(host, headers=cookie("browser-one-aaaaaaaa"))
+    b = await gemini_connect(host, headers=cookie("browser-two-bbbbbbbb"))
+    for ws in (a, b):
+      assert (await recv_json(ws)) == {"setupComplete": {}}
+      await ws.send(json.dumps({"clientContent": {"weightedPrompts": PROMPTS}}))
+    await a.send(json.dumps({"playbackControl": "PLAY"}))
+    assert await count_audio(a, 0.5, gemini_audio) > 0
+    await b.send(json.dumps({"playbackControl": "PLAY"}))
+    with pytest.raises(websockets.ConnectionClosed):
+      await asyncio.wait_for(b.recv(), 5)
+    assert b.close_code == 1013 and "MAX_CONCURRENT_STREAMS" in b.close_reason
+    await a.close()
+
+  with live_server() as (host, _, _):
+    asyncio.run(run(host))
+
+
+def test_gemini_api_key_is_the_access_token():
+  async def run(host):
+    for query in ("", "?key=wrong"):
+      # Rejected right after the handshake, before any setup message.
+      ws = await websockets.connect(f"ws://{host}{GEMINI_PATH}{query}")
+      with pytest.raises(websockets.ConnectionClosed):
+        await asyncio.wait_for(ws.recv(), 5)
+      assert ws.close_code == 1008 and "API key" in ws.close_reason
+    for query, headers in (("?key=s3cret-token-123", None), ("", {"x-goog-api-key": "s3cret-token-123"})):
+      ws = await gemini_connect(host, query=query, headers=headers)
+      assert (await recv_json(ws)) == {"setupComplete": {}}
+      await ws.close()
+
+  with live_server(access_token="s3cret-token-123") as (host, _, _):
+    asyncio.run(run(host))
