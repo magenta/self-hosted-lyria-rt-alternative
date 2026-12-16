@@ -1,5 +1,5 @@
 [project]
-name = "self-hosted-lyria-rt"
+name = "self-hosted-lyria-rt-alternative"
 version = "0.1.0"
 description = "One-click Prompt DJ live music streaming powered by Magenta RealTime 2 (MRT2) on Google Cloud Run."
 readme = "README.md"

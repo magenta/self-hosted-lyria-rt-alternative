@@ -45,7 +45,7 @@ def _download_gcs_file(rel_path: str, dest: Path) -> None:
   tmp = dest.with_suffix(dest.suffix + ".tmp")
   logger.info("Downloading %s from GCS -> %s", rel_path, dest)
   req = urllib.request.Request(
-      url, headers={"User-Agent": "self-hosted-lyria-rt/0.1"}
+      url, headers={"User-Agent": "self-hosted-lyria-rt-alternative/0.1"}
   )
   try:
     with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:

@@ -18,7 +18,7 @@
 #   MRT_MODELS      Models offered in the app (default "mrt2_small,mrt2_base";
 #                   others download/load the first time you pick them)
 #   PORT            Local port (default 8080)
-#   MAGENTA_HOME    Where weights are cached (default ~/Documents/Magenta/self_hosted_lyria_rt)
+#   MAGENTA_HOME    Where weights are cached (default ~/Documents/Magenta/self_hosted_lyria_rt_alternative)
 #   MRT_BACKEND     Force "mlx" or "docker" instead of auto-detecting
 #   NO_BROWSER=1    Don't open a browser tab
 
@@ -85,18 +85,12 @@ run_mock() {
 
 run_mlx() {
   say "Apple Silicon detected: running Magenta RealTime 2 on the Mac GPU (MLX)."
-  # The weights folder was renamed with the repo; move old downloads over once.
-  local old_home="${HOME}/Documents/Magenta/lyria_rt_migration"
-  local new_home="${HOME}/Documents/Magenta/self_hosted_lyria_rt"
-  if [[ -z "${MAGENTA_HOME:-}" && -d "${old_home}" && ! -e "${new_home}" ]]; then
-    mv "${old_home}" "${new_home}" && say "Moved cached weights to ${new_home}."
-  fi
   say "First run installs dependencies and downloads about 1 GB of weights for ${MODEL_SIZE}."
   make_venv .venv-local-mlx "${SERVER_DEPS[@]}" "magenta-rt[mlx]>=3.0.0" "huggingface_hub>=0.27.0"
   open_browser_when_ready
   say "Loading the model (watch progress here or in the browser) -> ${URL}"
   MRT_BACKEND=mlx MRT_MODEL_SIZE="${MODEL_SIZE}" MRT_MODELS="${MODELS}" \
-    MRT_IDLE_DISCONNECT_MIN=0 MAGENTA_HOME="${MAGENTA_HOME:-${HOME}/Documents/Magenta/self_hosted_lyria_rt}" \
+    MRT_IDLE_DISCONNECT_MIN=0 MAGENTA_HOME="${MAGENTA_HOME:-${HOME}/Documents/Magenta/self_hosted_lyria_rt_alternative}" \
     exec .venv-local-mlx/bin/python -m app.server --host 127.0.0.1 --port "${PORT}"
 }
 
@@ -121,7 +115,7 @@ run_docker() {
     "${tag}"
 }
 
-[[ -f app/server.py ]] || die "Run this from the self-hosted-lyria-rt repository."
+[[ -f app/server.py ]] || die "Run this from the self-hosted-lyria-rt-alternative repository."
 
 if [[ "${MOCK}" == "1" ]]; then
   run_mock

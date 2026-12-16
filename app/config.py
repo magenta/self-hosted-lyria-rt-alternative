@@ -10,14 +10,8 @@ import re
 VALID_MODEL_SIZES = frozenset({"mrt2_small", "mrt2_base"})
 VALID_DTYPE_MODES = frozenset({"auto", "bfloat16", "float16", "float32"})
 VALID_DOWNLOAD_SOURCES = frozenset({"gcs", "hf"})
-_MAGENTA_DIR = Path.home() / "Documents" / "Magenta"
-# Weights cache when MAGENTA_HOME is unset. Installs from before the repo was
-# renamed keep using their old folder instead of downloading everything again.
 DEFAULT_MAGENTA_HOME = (
-    _MAGENTA_DIR / "lyria_rt_migration"
-    if (_MAGENTA_DIR / "lyria_rt_migration").is_dir()
-    and not (_MAGENTA_DIR / "self_hosted_lyria_rt").exists()
-    else _MAGENTA_DIR / "self_hosted_lyria_rt"
+    Path.home() / "Documents" / "Magenta" / "self_hosted_lyria_rt_alternative"
 )
 
 
