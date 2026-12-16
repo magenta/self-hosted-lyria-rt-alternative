@@ -1,9 +1,10 @@
-# Deploy Prompt DJ (Magenta RealTime 2) to Cloud Run
+# Lyria RealTime Migration Kit: deploy to Cloud Run
 
-<walkthrough-tutorial-duration duration="10"></walkthrough-tutorial-duration>
+<walkthrough-tutorial-duration duration="30"></walkthrough-tutorial-duration>
 
-This replaces the retired Lyria RealTime API with your own **Magenta RealTime 2**
-server on a Cloud Run **NVIDIA L4 GPU** that scales to zero ($0 when idle).
+This replaces the Lyria RealTime API with your own **Magenta RealTime 2** server
+and the PromptDJ apps, on a Cloud Run **NVIDIA L4 GPU** that scales to zero
+($0 when idle).
 
 ## Pick a project
 
