@@ -74,7 +74,7 @@ git clone https://github.com/magenta/lyria-rt-migration && cd lyria-rt-migration
 ./scripts/run_local.sh
 ```
 
-The script detects your machine, installs what it needs on first run, downloads the weights (~1.7 GB for `mrt2_small`, cached in `~/Documents/Magenta`), starts the server and opens http://127.0.0.1:8080.
+The script detects your machine, installs what it needs on first run, downloads the weights (~1.7 GB for `mrt2_small`, cached in `~/Documents/Magenta/lyria_rt_migration`), starts the server and opens http://127.0.0.1:8080.
 
 | Your computer | What runs | Needs |
 | :--- | :--- | :--- |
@@ -100,7 +100,7 @@ Every page has the same bar in the bottom-left corner: an app switcher and the m
 | Prompt DJ Kaoss | `/apps/prompt-dj-kaoss/` | XY pad |
 | Lyria Snake | `/apps/lyria-snake/` | Game that steers the music |
 
-The three `/apps/` are the original AI Studio sources ([`frontends/`](frontends/README.md)) with no code changes. AI Studio apps reach the Lyria RealTime API through `genaiProxy.ts`, a `@google/genai` shim that tunnels `ai.live.music.connect()` over a same-origin WebSocket (`/api/live-ws`); this server implements that protocol on top of MRT2 ([`app/lyria_compat.py`](app/lyria_compat.py)), plus Lyria Snake's own `/ws/music` protocol. The model picker switches live sessions mid-stream on every app, and the choice is remembered per browser.
+The three `/apps/` are the original AI Studio sources ([`frontends/`](frontends/README.md)) with no code changes. AI Studio apps reach the Lyria RealTime API through `genaiProxy.ts`, a `@google/genai` shim that tunnels `ai.live.music.connect()` over a same-origin WebSocket (`/api/live-ws`); this server implements that protocol on top of MRT2 ([`app/lyria_compat.py`](app/lyria_compat.py)), plus Lyria Snake's own `/ws/music` protocol. Every page starts on `mrt2_small`; the model picker switches the page's music mid-stream, and the other model stays loaded on the GPU afterwards, so switching back and forth is instant.
 
 How Lyria RealTime's settings map onto MRT2:
 
@@ -144,7 +144,7 @@ Ways to spend even less:
 | **`mrt2_small`** (default) | 230M | ~1.7 GB | `bfloat16` on L4/A100/H100, `float16` on T4 | **10.3 ms/frame, RTF 0.26** — plenty of headroom |
 | **`mrt2_base`** | 2.4B | ~10.4 GB | `bfloat16` (Depthformer weights downcast, ~5.5 GB VRAM) | 37.3 ms/frame, RTF 0.93 — real time, but little headroom; prefer a faster GPU |
 
-**Switching models:** by default the image includes both, `mrt2_small` loads at startup and `mrt2_base` loads the first time someone picks it in the app (about 1–2 minutes; music keeps playing on the current model meanwhile, then switches at the next chunk). Both stay resident on the same GPU afterwards. `MRT_MODELS` controls which models are offered (`MRT_MODELS=mrt2_small` drops `mrt2_base` and ~10 GB from the image). The choice is remembered per browser and applies to every app.
+**Switching models:** by default the image includes both, `mrt2_small` loads at startup and `mrt2_base` loads the first time someone picks it in the app (about 1–2 minutes; music keeps playing on the current model meanwhile, then switches at the next chunk). Both stay resident on the same GPU afterwards. `MRT_MODELS` controls which models are offered (`MRT_MODELS=mrt2_small` drops `mrt2_base` and ~10 GB from the image). Every page load starts on `mrt2_small`, so the bigger model only loads when someone picks it.
 
 How it works:
 

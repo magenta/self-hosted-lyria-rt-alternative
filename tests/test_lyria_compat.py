@@ -250,23 +250,34 @@ def test_lyria_app_takes_over_this_browsers_prompt_dj_tab():
     asyncio.run(run(host))
 
 
-def test_model_cookie_and_model_endpoint():
+def test_model_choice_applies_to_the_page_and_resets_on_page_load():
   async def run(host, app):
     cid = "browser-one-aaaaaaaa"
-    ws = await genai_connect(host, cookie(cid, mrt_model="mrt2_base"))
+    ws = await genai_connect(host, cookie(cid))
+    await genai_send(ws, "setWeightedPrompts", {"weightedPrompts": PROMPTS})
+    await genai_send(ws, "play")
+    assert await count_audio(ws, 0.6) > 0
+    (session,) = app.state.slots.sessions(f"c:{cid}", kind="lyria")
+    assert session.ctl.active_model == "mrt2_small"  # Pages start on the default.
     async with httpx.AsyncClient() as http:
       status = (await http.get(f"http://{host}/api/status")).json()
-      assert status["models"]["mrt2_base"]["stage"] != "not loaded"
-      await genai_send(ws, "setWeightedPrompts", {"weightedPrompts": PROMPTS})
-      await genai_send(ws, "play")
-      assert await count_audio(ws, 0.8) > 0
-      (session,) = app.state.slots.sessions(f"c:{cid}", kind="lyria")
-      assert session.ctl.active_model == "mrt2_base"  # From the cookie.
-      r = await http.post(f"http://{host}/api/model", json={"model": "mrt2_small"},
+      assert status["models"]["mrt2_base"]["stage"] == "not loaded"  # Nothing loads unasked.
+      r = await http.post(f"http://{host}/api/model", json={"model": "mrt2_base"},
                           headers=cookie(cid))
-      assert r.status_code == 200 and "mrt_model=mrt2_small" in r.headers["set-cookie"]
+      assert r.status_code == 200 and "set-cookie" not in r.headers
       assert await count_audio(ws, 0.8) > 0  # Keeps playing across the switch.
-      assert session.ctl.active_model == "mrt2_small"
+      assert session.ctl.active_model == "mrt2_base"
+      # A reconnect from the same page keeps the choice...
+      again = await genai_connect(host, cookie(cid))
+      (_, fresh) = app.state.slots.sessions(f"c:{cid}", kind="lyria")
+      assert fresh.ctl.model == "mrt2_base"
+      await again.close()
+      # ...but loading a page starts over on mrt2_small.
+      assert (await http.get(f"http://{host}/apps/promptdj/", headers=cookie(cid))).status_code in (200, 404)
+      later = await genai_connect(host, cookie(cid))
+      newest = app.state.slots.sessions(f"c:{cid}", kind="lyria")[-1]
+      assert newest.ctl.model == "mrt2_small"
+      await later.close()
       bad = await http.post(f"http://{host}/api/model", json={"model": "lyria"})
       assert bad.status_code == 400
     await ws.close()

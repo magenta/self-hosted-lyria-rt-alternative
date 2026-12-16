@@ -42,7 +42,6 @@ from app.streaming import (
 logger = logging.getLogger(__name__)
 
 AUDIO_MIME = "audio/pcm;rate=48000;channels=2"
-MODEL_COOKIE = "mrt_model"
 # Lyria apps keep their own ~1.5-2 s playback buffer, so the server only needs
 # a small lead of its own (more would just add knob-to-ear latency).
 LYRIA_LEAD_MS = 400
@@ -209,6 +208,8 @@ class LyriaContext:
   authorized: Callable[[WebSocket], bool]
   message_allowed: Callable[[str], bool]
   client_of: Callable[[WebSocket], str]
+  # Model this browser picked on the current page (None = default model).
+  model_for: Callable[[str], str | None]
 
 
 async def serve_lyria_session(
@@ -256,7 +257,7 @@ async def serve_lyria_session(
   eng = registry.default_engine
   loop = asyncio.get_running_loop()
   ctl = StreamControl(model=registry.default_model)
-  wanted = websocket.cookies.get(MODEL_COOKIE, "")
+  wanted = ctx.model_for(client) or ""
   if wanted and wanted != registry.default_model and registry.ensure_loading(wanted):
     ctl.model = wanted  # Streams on the default model until this one is loaded.
   holder = StreamHolder(client=client, kind="lyria", ctl=ctl)

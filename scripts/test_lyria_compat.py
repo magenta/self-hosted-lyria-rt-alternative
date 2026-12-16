@@ -17,8 +17,10 @@ import argparse
 import asyncio
 import base64
 import json
+import secrets
 import sys
 import time
+import urllib.request
 import wave
 
 import numpy as np
@@ -28,9 +30,15 @@ import websockets
 async def run(args: argparse.Namespace) -> dict:
   ws_url = args.url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
   ws_url += "/api/live-ws"
-  headers = {}
+  # Pick the model the way the app bar does: POST /api/model for this "browser".
+  headers = {"Cookie": f"mrt_cid=cli{secrets.token_hex(12)}"}
   if args.model:
-    headers["Cookie"] = f"mrt_model={args.model}"
+    req = urllib.request.Request(
+        args.url.rstrip("/") + "/api/model", method="POST", headers=headers,
+        data=json.dumps({"model": args.model}).encode(),
+    )
+    req.add_header("Content-Type", "application/json")
+    urllib.request.urlopen(req, timeout=30).read()
   prompts = [{"text": p.split(":")[0], "weight": float(p.split(":")[1]) if ":" in p else 1.0}
              for p in args.prompt]
   pcm = bytearray()
@@ -91,7 +99,7 @@ def main() -> int:
   ap.add_argument("--prompt", action="append", default=None,
                   help='Weighted prompt "text:weight" (repeatable)')
   ap.add_argument("--config", default="", help="musicGenerationConfig JSON")
-  ap.add_argument("--model", default="", help="mrt2_small | mrt2_base (sets the mrt_model cookie)")
+  ap.add_argument("--model", default="", help="mrt2_small | mrt2_base (picked via POST /api/model first)")
   ap.add_argument("--ready-timeout", type=float, default=600.0,
                   help="Seconds to wait for a cold start")
   ap.add_argument("--save-wav", default="")

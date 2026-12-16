@@ -17,7 +17,7 @@
 #   MRT_MODELS      Models offered in the app (default "mrt2_small,mrt2_base";
 #                   others download/load the first time you pick them)
 #   PORT            Local port (default 8080)
-#   MAGENTA_HOME    Where weights are cached (default ~/Documents/Magenta)
+#   MAGENTA_HOME    Where weights are cached (default ~/Documents/Magenta/lyria_rt_migration)
 #   MRT_BACKEND     Force "mlx" or "docker" instead of auto-detecting
 #   NO_BROWSER=1    Don't open a browser tab
 
@@ -89,7 +89,7 @@ run_mlx() {
   open_browser_when_ready
   say "Loading the model (watch progress here or in the browser) -> ${URL}"
   MRT_BACKEND=mlx MRT_MODEL_SIZE="${MODEL_SIZE}" MRT_MODELS="${MODELS}" \
-    MRT_IDLE_DISCONNECT_MIN=0 MAGENTA_HOME="${MAGENTA_HOME:-${HOME}/Documents/Magenta}" \
+    MRT_IDLE_DISCONNECT_MIN=0 MAGENTA_HOME="${MAGENTA_HOME:-${HOME}/Documents/Magenta/lyria_rt_migration}" \
     exec .venv-local-mlx/bin/python -m app.server --host 127.0.0.1 --port "${PORT}"
 }
 

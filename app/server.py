@@ -29,7 +29,6 @@ from app.config import ServerConfig, VALID_MODEL_SIZES
 from app.engine import FRAME_MS, BaseStreamingEngine, WeightedPrompt, sanitize_prompts
 from app.lyria_compat import (
     BUSY_MESSAGE,
-    MODEL_COOKIE,
     GenaiProxyProtocol,
     LyriaContext,
     MusicWsProtocol,
@@ -124,6 +123,10 @@ def create_app(
   ws_message_limiter = RateLimiter(max_requests=1800, window_seconds=60.0)
   http_sessions: dict[str, HttpStreamSession] = {}
   http_holders: dict[str, StreamHolder] = {}
+  # Model picked on a Lyria app page, per browser. Every page load starts over
+  # on the default model (mrt2_small), so a bigger model only ever loads when
+  # someone picks it; the choice covers that page's reconnects.
+  client_models: dict[str, str] = {}
   # A slot = a listener actively generating (GPU time is the bottleneck).
   slots = StreamSlots(cfg.max_concurrent_streams)
 
@@ -233,10 +236,10 @@ def create_app(
     elif path == "/" or path.startswith(("/static/", "/apps/")):
       # Always revalidate (ETag) so redeploys never serve a stale UI.
       response.headers["Cache-Control"] = "no-cache"
-    if (
-        response.headers.get("content-type", "").startswith("text/html")
-        and not _CLIENT_ID_RE.fullmatch(request.cookies.get(CLIENT_COOKIE, ""))
-    ):
+    is_page = response.headers.get("content-type", "").startswith("text/html")
+    if is_page:
+      client_models.pop(client_identity(request), None)  # New page: default model.
+    if is_page and not _CLIENT_ID_RE.fullmatch(request.cookies.get(CLIENT_COOKIE, "")):
       # Identifies this browser so its tabs and apps hand one stream between
       # them instead of being refused as busy (see StreamSlots).
       response.set_cookie(
@@ -306,8 +309,9 @@ def create_app(
   async def choose_model(request: Request):
     """Pick the MRT2 model for this browser's Lyria-compatible app sessions.
 
-    Used by the app switcher. Live sessions switch at the next chunk once the
-    model is loaded; the cookie applies it to sessions opened later.
+    Used by the app bar's model picker. Live sessions switch at the next chunk
+    once the model is loaded, and sessions the page opens later (reconnects)
+    use it too, until the browser loads a page again.
     """
     _require_auth_http(request)
     try:
@@ -317,13 +321,11 @@ def create_app(
     name = body.get("model") if isinstance(body, dict) else None
     if not isinstance(name, str) or not registry.ensure_loading(name):
       raise HTTPException(status_code=400, detail=f"Model {name!r} is not available")
-    for holder in slots.sessions(client_identity(request), kind="lyria"):
+    client = client_identity(request)
+    client_models[client] = name
+    for holder in slots.sessions(client, kind="lyria"):
       holder.ctl.model = name
-    response = JSONResponse({"requested": name, "models": registry.all_info()})
-    response.set_cookie(
-        MODEL_COOKIE, name, max_age=_COOKIE_MAX_AGE, path="/", samesite="lax"
-    )
-    return response
+    return {"requested": name, "models": registry.all_info()}
 
   # ---------------------------------------------------------------------------
   # Lyria RealTime-compatible endpoints (apps written for the Lyria RT API)
@@ -356,6 +358,7 @@ def create_app(
       authorized=_ws_authorized,
       message_allowed=lambda client: ws_message_limiter.allow(f"wsmsg:{client}"),
       client_of=client_identity,
+      model_for=client_models.get,
   )
 
   @app.websocket("/api/live-ws")

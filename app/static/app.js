@@ -91,20 +91,9 @@
     mrt2_small: 'MRT2 Small (fast)',
     mrt2_base: 'MRT2 Base (hi-fi)',
   };
-  const MODEL_COOKIE = 'mrt_model'; // Shared with the other apps (see switcher.js).
-  let desiredModel = readCookie(MODEL_COOKIE); // What the listener picked.
+  let desiredModel = null; // What the listener picked (each page load starts on the default).
   let activeModel = null; // What the server is generating with.
   let modelPollTimer = null;
-
-  function readCookie(name) {
-    const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
-    return match ? decodeURIComponent(match[1]) : null;
-  }
-
-  function writeCookie(name, value, maxAgeSeconds) {
-    const age = maxAgeSeconds ? `; max-age=${maxAgeSeconds}` : '';
-    document.cookie = `${name}=${encodeURIComponent(value)}; path=/; samesite=lax${age}`;
-  }
 
   // DOM
   const $ = (id) => document.getElementById(id);
@@ -989,7 +978,6 @@
   // the switch happens on this page's own stream.
   window.mrt2ModelHandler = (name) => {
     desiredModel = name;
-    writeCookie(MODEL_COOKIE, desiredModel, 365 * 24 * 3600);
     sendControl({ type: 'model', model: desiredModel });
     const status = serverInfo && serverInfo.models && serverInfo.models[desiredModel];
     if (status && status.ready) {

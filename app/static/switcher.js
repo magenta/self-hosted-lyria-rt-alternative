@@ -21,7 +21,6 @@
     { path: '/apps/lyria-snake/', name: 'Lyria Snake', note: 'game' },
   ];
   const MODEL_LABELS = { mrt2_small: 'MRT2 Small (fast)', mrt2_base: 'MRT2 Base (hi-fi)' };
-  const MODEL_COOKIE = 'mrt_model';
   const here = location.pathname.endsWith('/') ? location.pathname : `${location.pathname}/`;
   const current = APPS.find((a) => a.path === here) || APPS[0];
   const isMainUi = current.path === '/'; // Shows its own warm-up progress.
@@ -101,15 +100,6 @@
     if (!sticky) toastTimer = setTimeout(() => toast.classList.add('hidden'), 5000);
   }
 
-  function readCookie(name) {
-    const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
-    return match ? decodeURIComponent(match[1]) : null;
-  }
-
-  function writeCookie(name, value) {
-    document.cookie = `${name}=${encodeURIComponent(value)}; path=/; max-age=31536000; samesite=lax`;
-  }
-
   /** Fill the picker; it stays hidden unless the server offers several models. */
   function renderModels(models, value) {
     if (!models || models.length < 2) {
@@ -172,7 +162,6 @@
 
   select.addEventListener('change', async () => {
     const name = select.value;
-    writeCookie(MODEL_COOKIE, name);
     if (typeof window.mrt2ModelHandler === 'function') {
       window.mrt2ModelHandler(name); // The page switches its own stream.
       return;
@@ -219,9 +208,7 @@
       return; // Status unavailable (e.g. auth required): stay minimal.
     }
     if (info && info.models && !select.options.length) {
-      const models = Object.keys(info.models);
-      const chosen = readCookie(MODEL_COOKIE);
-      renderModels(models, models.includes(chosen) ? chosen : info.default_model);
+      renderModels(Object.keys(info.models), info.default_model); // Pages start on the default.
     }
     watchWarmup(info);
   }
