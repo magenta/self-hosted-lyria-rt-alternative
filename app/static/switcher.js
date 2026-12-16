@@ -1,32 +1,33 @@
 /**
- * Shared app bar on every page served by the MRT2 server: an app switcher
- * (PromptDJ MIDI at / and the Lyria RealTime demo apps at /apps/<name>/) and
- * the MRT2 model picker.
+ * Shared app bar on every app served by the MRT2 server (/apps/<name>/): an
+ * app switcher and the MRT2 model picker.
  *
  * Self-contained (Shadow DOM, external stylesheet) so it works under the
  * strict Content-Security-Policy and never clashes with an app's own styles.
  *
- * Model changes: on the Lyria apps the bar asks the server to switch this
- * browser's sessions (POST /api/model). The page at / registers
- * `window.mrt2ModelHandler` to switch over its own stream instead, and keeps
- * the picker in sync with `mrt2:models` events.
+ * Model changes: by default the bar asks the server to switch this browser's
+ * Lyria RealTime sessions (POST /api/model). An app that streams through its
+ * own connection (PromptDJ MIDI) registers `window.mrt2ModelHandler` to switch
+ * it instead, keeps the picker in sync with `mrt2:models` events, and shows its
+ * own warm-up progress.
  */
 (() => {
   if (window.top !== window || document.querySelector('mrt2-switcher')) return;
 
   const APPS = [
-    { path: '/', name: 'PromptDJ MIDI', note: 'knobs + MIDI controllers' },
     { path: '/apps/promptdj/', name: 'PromptDJ', note: 'text prompts + settings' },
+    { path: '/apps/promptdj-midi/', name: 'PromptDJ MIDI', note: 'knobs + MIDI controllers' },
     { path: '/apps/prompt-dj-kaoss/', name: 'Prompt DJ Kaoss', note: 'XY pad' },
     { path: '/apps/lyria-snake/', name: 'Lyria Snake', note: 'game' },
   ];
   const MODEL_LABELS = { mrt2_small: 'MRT2 Small (fast)', mrt2_base: 'MRT2 Base (hi-fi)' };
   const here = location.pathname.endsWith('/') ? location.pathname : `${location.pathname}/`;
-  const current = APPS.find((a) => a.path === here) || APPS[0];
-  const isMainUi = current.path === '/'; // Shows its own warm-up progress.
+  const current = APPS.find((a) => a.path === here) || null;
+  // Apps with their own stream (and warm-up UI) register a model handler first.
+  const ownStream = typeof window.mrt2ModelHandler === 'function';
 
   const host = document.createElement('mrt2-switcher');
-  host.dataset.app = current.path.split('/').filter(Boolean).pop() || 'main';
+  host.dataset.app = here.split('/').filter(Boolean).pop() || 'home';
   const root = host.attachShadow({ mode: 'open' });
 
   /** Tiny DOM builder (no innerHTML anywhere). */
@@ -61,7 +62,7 @@
     el('link', { rel: 'stylesheet', href: '/static/switcher.css' }),
     el('div', { class: 'wrap' }, [panel, toast, el('div', { class: 'bar' }, [pill, select])]),
   );
-  label.textContent = current.name;
+  label.textContent = current ? current.name : 'Apps';
   // Show the app name briefly, then shrink to an icon so it never covers the app.
   setTimeout(() => pill.classList.add('collapsed'), 4000);
 
@@ -181,7 +182,7 @@
 
   /** Cold start (GPU scaled to zero): say why the app is waiting. */
   async function watchWarmup(info, shown = false) {
-    if (isMainUi) return;
+    if (ownStream) return;
     if (info && info.ready) {
       if (shown) showToast('Magenta RealTime 2 is ready. Press play.');
       return;

@@ -20,7 +20,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import HTTPConnection
 import uvicorn
@@ -249,20 +249,15 @@ def create_app(
     return response
 
   app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-  @app.get("/apps/promptdj-midi/", include_in_schema=False)
-  @app.get("/apps/promptdj-midi", include_in_schema=False)
-  async def promptdj_midi_moved():
-    # PromptDJ MIDI is served at / (an earlier build also bundled the original).
-    return RedirectResponse("/", status_code=301)
-
   if APPS_DIR.is_dir():
-    # Lyria RealTime demo apps (frontends/), built to talk to /api/live-ws.
+    # The web apps, each at /apps/<name>/ (built from frontends/, except the
+    # plain-JS PromptDJ MIDI).
     app.mount("/apps", StaticFiles(directory=str(APPS_DIR), html=True), name="apps")
 
   @app.get("/")
   async def index():
-    return FileResponse(STATIC_DIR / "index.html")
+    """App chooser."""
+    return FileResponse(STATIC_DIR / "home.html")
 
   @app.get("/favicon.ico", include_in_schema=False)
   async def favicon():

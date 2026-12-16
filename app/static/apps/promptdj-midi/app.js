@@ -424,7 +424,7 @@
       const rate = (serverInfo && serverInfo.sample_rate) || 48000;
       const ctx = new AudioContext({ sampleRate: rate, latencyHint: 'interactive' });
       try {
-        await ctx.audioWorklet.addModule('/static/audio-worklet.js');
+        await ctx.audioWorklet.addModule('/apps/promptdj-midi/audio-worklet.js');
       } catch (err) {
         ctx.close().catch(() => {});
         throw err;

@@ -219,7 +219,8 @@ def test_engine_load_failure_is_reported(monkeypatch):
 def test_static_assets_revalidate_and_api_is_not_cached():
   with _make_client() as client:
     assert client.get("/").headers["Cache-Control"] == "no-cache"
-    assert client.get("/static/app.js").headers["Cache-Control"] == "no-cache"
+    assert client.get("/apps/promptdj-midi/app.js").headers["Cache-Control"] == "no-cache"
+    assert client.get("/static/switcher.js").headers["Cache-Control"] == "no-cache"
     assert client.get("/health").headers["Cache-Control"] == "no-store"
 
 

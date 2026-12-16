@@ -43,9 +43,9 @@ MRT_MODELS=mrt2_small ./deploy/cloudrun/deploy.sh
 
 ## Open Prompt DJ
 
-Open the URL printed at the end and press play. The switcher in the bottom-left
-corner switches between the apps (PromptDJ MIDI, PromptDJ, Prompt DJ Kaoss, Lyria
-Snake) and the model (MRT2 Small or Base). After a period of inactivity
+Open the URL printed at the end, pick an app (PromptDJ, PromptDJ MIDI, Prompt DJ
+Kaoss or Lyria Snake) and press play. The bar in each app's bottom-left corner
+switches apps and models (MRT2 Small or Base). After a period of inactivity
 the GPU scales to zero; the next visit cold-starts it (about 1-2 minutes, the
 page shows progress).
 

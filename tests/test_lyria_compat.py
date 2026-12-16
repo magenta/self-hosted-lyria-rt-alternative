@@ -26,6 +26,8 @@ from app.lyria_compat import (
 )
 from app.server import APPS_DIR, create_app
 
+APPS = ("promptdj", "promptdj-midi", "prompt-dj-kaoss", "lyria-snake")
+
 CHUNK_BYTES = 5 * 1920 * 2 * 2  # chunk_frames=5 of 40 ms, stereo int16.
 PROMPTS = [{"text": "Bossa Nova", "weight": 1.0}, {"text": "Lush Strings", "weight": 0.5}]
 
@@ -303,15 +305,15 @@ def test_browser_cookie_and_app_csp():
   cfg = ServerConfig(mock_mode=True, host="127.0.0.1")
   from fastapi.testclient import TestClient  # pylint: disable=import-outside-toplevel
   with TestClient(create_app(config=cfg, engine=MockMRT2Engine(cfg))) as client:
-    r = client.get("/")
+    r = client.get("/")  # App chooser.
     assert "mrt_cid=" in r.headers["set-cookie"] and "httponly" in r.headers["set-cookie"].lower()
     assert "unsafe-inline" not in r.headers["Content-Security-Policy"]
+    for app in APPS:
+      assert f'href="/apps/{app}/"' in r.text
     assert "set-cookie" not in client.get("/api/status").headers
-    moved = client.get("/apps/promptdj-midi/", follow_redirects=False)
-    assert moved.status_code == 301 and moved.headers["location"] == "/"
     if not (APPS_DIR / "promptdj" / "index.html").exists():
       pytest.skip("frontends not built (cd frontends && npm install && npm run build)")
-    for app in ("promptdj", "prompt-dj-kaoss", "lyria-snake"):
+    for app in APPS:
       page = client.get(f"/apps/{app}/")
       assert page.status_code == 200 and "/static/switcher.js" in page.text
       csp = page.headers["Content-Security-Policy"]

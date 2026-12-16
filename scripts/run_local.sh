@@ -10,8 +10,8 @@
 # - Linux / Windows (WSL2) with an NVIDIA GPU: builds and runs the same Docker
 #   image as Cloud Run. Needs Docker + the NVIDIA Container Toolkit.
 #
-# Then open http://127.0.0.1:8080 (the script opens it for you). All the apps
-# (PromptDJ MIDI, PromptDJ, Kaoss, Snake) and the model picker are at the bottom left.
+# Then open http://127.0.0.1:8080 (the script opens it for you) and pick an app
+# (PromptDJ, PromptDJ MIDI, Kaoss, Snake). Each has a model picker at the bottom left.
 #
 # Optional environment variables:
 #   MRT_MODEL_SIZE  Model loaded at startup: mrt2_small (default) | mrt2_base

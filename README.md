@@ -4,7 +4,7 @@ The Lyria RealTime API (`lyria-realtime-exp`) is shutting down. This kit lets yo
 
 You get:
 
-- **The apps:** PromptDJ MIDI, PromptDJ, Prompt DJ Kaoss and Lyria Snake, streaming music you steer in real time with text prompts.
+- **The apps:** PromptDJ, PromptDJ MIDI, Prompt DJ Kaoss and Lyria Snake, streaming music you steer in real time with text prompts.
 - **Two models** to switch between mid-song: `mrt2_small` (fast) and `mrt2_base` (higher quality).
 - **A Lyria RealTime-compatible API**, so your own Lyria apps can move over too.
 
@@ -46,12 +46,12 @@ On an M3 Max, both models run comfortably in real time. Weights are cached in `~
 
 ## Using the apps
 
-Open your URL and press play. Turn knobs, drag sliders, or type new prompts, and the music follows within a few seconds.
+Open your URL, pick an app and press play. Turn knobs, drag sliders, or type new prompts, and the music follows within a few seconds.
 
 | App | Where | How you play it |
 | :--- | :--- | :--- |
-| PromptDJ MIDI | `/` | 16 prompt knobs; map them to a MIDI controller with the MIDI button |
 | PromptDJ | `/apps/promptdj/` | Prompt sliders plus temperature, guidance and top-k |
+| PromptDJ MIDI | `/apps/promptdj-midi/` | 16 prompt knobs; map them to a MIDI controller with the MIDI button |
 | Prompt DJ Kaoss | `/apps/prompt-dj-kaoss/` | Drag a dot around an XY pad that blends four prompts |
 | Lyria Snake | `/apps/lyria-snake/` | Play Snake; the genres you eat steer the music |
 
@@ -66,7 +66,7 @@ After you've been away, the first visit takes about a minute while the GPU start
 
 ## Moving your own Lyria RealTime app
 
-The three apps under `/apps/` are the original AI Studio apps with no code changes. AI Studio apps talk to Lyria RealTime through `genaiProxy.ts`, a stand-in for `@google/genai` that sends `ai.live.music.connect()` sessions over a WebSocket to `/api/live-ws`. This server speaks that protocol, so:
+PromptDJ, Prompt DJ Kaoss and Lyria Snake are the original AI Studio apps with no code changes (PromptDJ MIDI is a re-creation). AI Studio apps talk to Lyria RealTime through `genaiProxy.ts`, a stand-in for `@google/genai` that sends `ai.live.music.connect()` sessions over a WebSocket to `/api/live-ws`. This server speaks that protocol, so:
 
 - **An AI Studio app:** build it and serve it from this server (put the build in `app/static/apps/<name>/`).
 - **Another browser app using `@google/genai`:** use the same shim in place of the SDK.

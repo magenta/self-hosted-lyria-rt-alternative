@@ -10,9 +10,10 @@ Lyria RealTime API:
 | Prompt DJ Kaoss | `/apps/prompt-dj-kaoss/` | Kaoss-pad style XY surface blending four prompts |
 | Lyria Snake | `/apps/lyria-snake/` | Snake game that steers the music as you eat genres |
 
-PromptDJ MIDI lives at `/` (in `app/static/`): a re-creation of the Lyria app
-with warm-up progress and an HTTP fallback. Every page has the same bar in the
-bottom-left corner to jump between apps and pick the MRT2 model.
+PromptDJ MIDI (`/apps/promptdj-midi/`) is a plain-JavaScript re-creation of the
+Lyria app with no build step; its source lives directly in
+`app/static/apps/promptdj-midi/`. Every app has the same bar in the bottom-left
+corner to jump between apps and pick the MRT2 model, and `/` lists them all.
 
 ## How they connect
 
