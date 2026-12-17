@@ -1,26 +1,40 @@
 # Self-Hosted Lyria RealTime Alternative
 
-**Self-host a drop-in replacement for the Lyria RealTime API.**
+Google's [Lyria RealTime API](https://ai.google.dev/gemini-api/docs/music-generation) (`models/lyria-realtime-exp`) [shut down on December 15, 2026](https://aistudio.google.com/docs/deprecations#lyria-preview-models). This repo runs the same API on a server you control, with music from Google's open-weights [Magenta RealTime 2](https://huggingface.co/google/magenta-realtime-2) model. Code written for Lyria RealTime keeps working once you change its import.
 
-Google's Lyria RealTime API (`models/lyria-realtime-exp`, the live music API in the [Gemini API music generation docs](https://ai.google.dev/gemini-api/docs/music-generation)) [shut down on December 15, 2026](https://aistudio.google.com/docs/deprecations#lyria-preview-models). This kit runs the same API on your own server. It generates music with Google's open-weights [Magenta RealTime 2](https://huggingface.co/google/magenta-realtime-2) model, but speaks the Lyria RealTime protocol, so code written for Lyria RealTime keeps working: change its import to the drop-in client your server hosts, which has the same API, and nothing else changes.
+1. **[Start your server](#step-1-start-your-server)** on Google Cloud with one command, or on your own computer.
+2. **[Point your app at it](#step-2-point-your-app-at-it)** by changing an import.
 
-Your server also hosts the Lyria RealTime demo apps (PromptDJ, PromptDJ MIDI, Prompt DJ Kaoss and Lyria Snake), so you can play with it in a browser right away.
+Your server also hosts the Lyria RealTime demo apps (PromptDJ, PromptDJ MIDI, Prompt DJ Kaoss and Lyria Snake), so you can try it in a browser right away.
 
 ## Step 1: Start your server
 
 ### On Google Cloud
 
-You need a Google Cloud project with billing enabled. Click the button, or run the commands yourself from any machine with `gcloud`:
+You need a Google Cloud project with billing enabled.
 
-[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https://github.com/magenta/self-hosted-lyria-rt-alternative&cloudshell_tutorial=deploy/cloudrun/cloudshell_tutorial.md&show=terminal)
+1. Open this repo in Cloud Shell, a terminal in your browser:
 
-```bash
-git clone https://github.com/magenta/self-hosted-lyria-rt-alternative
-cd self-hosted-lyria-rt-alternative
-GCP_PROJECT=your-project-id ./deploy/cloudrun/deploy.sh
-```
+   [![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https://github.com/magenta/self-hosted-lyria-rt-alternative&cloudshell_tutorial=deploy/cloudrun/cloudshell_tutorial.md&show=terminal)
 
-This deploys the server to Cloud Run on one NVIDIA L4 GPU and ends by printing **your server's URL**, like `https://mrt2-prompt-dj-abc123xyz-uc.a.run.app`. Open it in a browser to play the demo apps. The first build takes 20–30 minutes; later deploys take about 5. It costs about \$1/hr while someone is playing and \$0 when nobody is (see [Cost](#cost)).
+   Or clone it on any machine with the [gcloud CLI](https://cloud.google.com/sdk/docs/install):
+
+   ```bash
+   git clone https://github.com/magenta/self-hosted-lyria-rt-alternative
+   cd self-hosted-lyria-rt-alternative
+   ```
+
+2. Deploy, with your project's ID in place of `your-project-id`:
+
+   ```bash
+   GCP_PROJECT=your-project-id ./deploy/cloudrun/deploy.sh
+   ```
+
+   The first deploy takes 20–30 minutes; later ones take about 5.
+
+3. At the end, the script prints **your server's URL**, like `https://mrt2-prompt-dj-abc123xyz-uc.a.run.app`. Open it, pick an app and press play.
+
+The server runs on one NVIDIA L4 GPU. It costs about \$1/hr while someone is playing and \$0 when nobody is (see [Cost](#cost)). It's public: anyone who has the URL can use it, unless you [restrict access](#deploy-options).
 
 ### On your own computer
 
@@ -30,7 +44,7 @@ cd self-hosted-lyria-rt-alternative
 ./scripts/run_local.sh
 ```
 
-**Your server's URL** is `http://127.0.0.1:8080`. The script sets everything up on first run and downloads the weights to `~/Documents/Magenta/self_hosted_lyria_rt_alternative`.
+The first run installs what it needs and downloads the model (to `~/Documents/Magenta/self_hosted_lyria_rt_alternative`). Then it opens **your server's URL**, `http://127.0.0.1:8080`, in your browser: pick an app and press play.
 
 | Your computer | What runs | You need |
 | :--- | :--- | :--- |
@@ -41,11 +55,13 @@ cd self-hosted-lyria-rt-alternative
 ## Step 2: Point your app at it
 
 > [!IMPORTANT]
-> **`YOUR-SERVER` below means your server's URL from Step 1.** Replace `https://YOUR-SERVER` with the URL `deploy.sh` printed, like `https://mrt2-prompt-dj-abc123xyz-uc.a.run.app`, or with `http://127.0.0.1:8080` if the server runs on your computer. To look up the Cloud Run URL again, run `gcloud run services describe mrt2-prompt-dj --region=us-central1 --format='value(status.url)'`.
+> Replace **`https://YOUR-SERVER`** in the code below with your server's URL from Step 1 (`http://127.0.0.1:8080` for a server on your own computer). To look up your Cloud Run URL again, run `gcloud run services describe mrt2-prompt-dj --region=us-central1 --format='value(status.url)'`.
 
-Your server hosts drop-in copies of the Gemini SDK's Lyria RealTime client, one for JavaScript and one for Python. Take your code from the Lyria RealTime docs and change only the import (and, outside the browser, where the server is).
+Your server hosts drop-in copies of the Gemini SDK's Lyria RealTime client. Start from your existing Lyria RealTime code and change only the lines marked below.
 
-**JavaScript in a web page:** import the client from your server. It connects back to the server it came from.
+### JavaScript in a web page
+
+Import the client from your server instead of `@google/genai`. It connects back to the server it came from, so this is the only change:
 
 ```diff
 -import { GoogleGenAI } from '@google/genai';
@@ -74,13 +90,35 @@ Your server hosts drop-in copies of the Gemini SDK's Lyria RealTime client, one 
  session.play();
 ```
 
-**JavaScript in Node.js 22+ or a bundled app:** copy the client and its TypeScript types into your project with `curl -O https://YOUR-SERVER/sdk/genai.js -O https://YOUR-SERVER/sdk/genai.d.ts`, import `./genai.js` instead of `@google/genai`, and say where your server is: `new GoogleGenAI({ apiVersion: 'v1alpha', httpOptions: { baseUrl: 'https://YOUR-SERVER' } })`.
+### JavaScript in Node.js or a bundled app
 
-**Python:** install the client, then replace `google` with `lyria_rt` in your imports and say where your server is.
+Download the client and its TypeScript types into your project (Node.js 22 or newer):
+
+```bash
+curl -O https://YOUR-SERVER/sdk/genai.js -O https://YOUR-SERVER/sdk/genai.d.ts
+```
+
+Import it instead of `@google/genai`, and tell it where your server is. The rest of your code stays the same:
+
+```diff
+-import { GoogleGenAI } from '@google/genai';
++import { GoogleGenAI } from './genai.js';
+
+-const ai = new GoogleGenAI({ apiVersion: 'v1alpha' });
++const ai = new GoogleGenAI({ apiVersion: 'v1alpha', httpOptions: { baseUrl: 'https://YOUR-SERVER' } });
+```
+
+### Python
+
+Install the client:
 
 ```bash
 pip install "lyria-rt @ git+https://github.com/magenta/self-hosted-lyria-rt-alternative#subdirectory=clients/python"
 ```
+
+(Or download `https://YOUR-SERVER/sdk/lyria_rt.py` into your project and `pip install websockets`.)
+
+Replace `google` with `lyria_rt` in your imports, and tell the client where your server is:
 
 ```diff
  import asyncio
@@ -91,7 +129,7 @@ pip install "lyria-rt @ git+https://github.com/magenta/self-hosted-lyria-rt-alte
 
  client = genai.Client(
 -    http_options={"api_version": "v1alpha"},
-+    http_options={"api_version": "v1alpha", "base_url": "https://YOUR-SERVER"},  # or http://127.0.0.1:8080
++    http_options={"api_version": "v1alpha", "base_url": "https://YOUR-SERVER"},
  )
 
  async def main():
@@ -110,26 +148,26 @@ pip install "lyria-rt @ git+https://github.com/magenta/self-hosted-lyria-rt-alte
  asyncio.run(main())
 ```
 
-Instead of pip, you can copy `lyria_rt.py` from `https://YOUR-SERVER/sdk/lyria_rt.py` into your project; it only needs `pip install websockets`.
+### Good to know
 
-The rest of the API works as documented: `setWeightedPrompts`, `setMusicGenerationConfig`, `play`, `pause`, `stop`, `resetContext` and `close` (in Python, `set_weighted_prompts` and so on, plus `receive`), with audio arriving in `serverContent.audioChunks`. Pass an API key only if your server sets `APP_ACCESS_TOKEN`. To check your server from Python, run `python3 scripts/test_genai_sdk.py --url https://YOUR-SERVER`.
-
-Each client is a single file that doesn't use Google's SDKs (the Python one needs only `websockets`), so SDK updates can't break your app, and your app can keep using the latest SDK for other Gemini APIs. See [`clients/`](clients/README.md).
+- **Same API.** Everything else works as in the [Lyria RealTime docs](https://ai.google.dev/gemini-api/docs/music-generation): `setWeightedPrompts`, `setMusicGenerationConfig`, `play`, `pause`, `stop`, `resetContext` and `close` (in Python, `set_weighted_prompts` and so on, plus `receive`).
+- **No Google SDK needed.** Each client is a single file that doesn't use Google's SDKs (the Python one needs only `websockets`), so SDK updates can't break your app, and your app can still use the latest SDK for other Gemini APIs. More in [`clients/`](clients/README.md).
+- **API key:** leave it out, unless your server sets `APP_ACCESS_TOKEN`; then pass that token as the API key.
+- **Check your server** from the command line: `python3 scripts/test_genai_sdk.py --url https://YOUR-SERVER`.
 
 ### Or keep Google's SDK
 
-Google's SDKs also work with your server if you only change how the client is created: `httpOptions: { baseUrl: 'https://YOUR-SERVER' }` in JavaScript, `http_options={"base_url": "https://YOUR-SERVER"}` in Python, plus `apiKey`/`api_key` set to any value. But both SDKs removed live music in version 3.10, so your app has to stay on 3.9 or earlier (`npm install @google/genai@3.9`, `pip install "google-genai<3.10"`). The Python SDK also always connects with `wss://`, so it needs an HTTPS server such as your Cloud Run URL. To check your server with it, run `python3 scripts/test_genai_sdk.py --url https://YOUR-SERVER --client google-genai`.
+Google's SDKs also work with your server if you change only how the client is created: `httpOptions: { baseUrl: 'https://YOUR-SERVER' }` in JavaScript, `http_options={"base_url": "https://YOUR-SERVER"}` in Python, plus `apiKey`/`api_key` set to any value. But both SDKs removed live music in version 3.10, so your app has to stay on 3.9 or earlier (`npm install @google/genai@3.9`, `pip install "google-genai<3.10"`). The Python SDK also only connects with `wss://`, so it needs an HTTPS server such as your Cloud Run URL.
 
 ### What's different from Lyria RealTime
 
 - **The model:** Magenta RealTime 2 makes the music. `models/lyria-realtime-exp` plays the server's default model (`mrt2_small`); ask for `models/mrt2_small` or `models/mrt2_base` to pick one ([compare them](#models)).
 - **Settings:** `temperature`, `topK` and `guidance` work as before. `bpm`, `density`, `brightness`, `scale`, `muteBass`, `muteDrums`, `onlyBassAndDrums`, `seed` and `musicGenerationMode` are accepted but ignored, because Magenta RealTime 2 has no equivalent yet.
 - **No prompt filtering:** the server never sends `filteredPrompt`.
-- **API key:** none is needed, unless you set `APP_ACCESS_TOKEN` on the server; then that token is the key.
 - **One stream at a time** by default, since there's one GPU. If someone else is already playing, `play` closes the connection with code 1013 (try again later). Set `MAX_CONCURRENT_STREAMS` to share the GPU.
 - **Without a client library:** open a WebSocket to `wss://YOUR-SERVER/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateMusic` (`ws://` for a local server) and send the same JSON messages as the Gemini API (`setup`, `clientContent`, `musicGenerationConfig`, `playbackControl`).
 
-## Try the demo apps
+## Demo apps
 
 Open your server's URL in a browser and pick an app:
 
@@ -142,7 +180,7 @@ Open your server's URL in a browser and pick an app:
 
 Each app has a bar in its bottom-left corner to switch apps and models. When the GPU has been idle, the first visit takes about a minute while it starts up; the page shows progress.
 
-PromptDJ, Prompt DJ Kaoss and Lyria Snake are the original AI Studio apps with no code changes. AI Studio apps reach Lyria through a `genaiProxy.ts` shim, which the server also speaks, so you can host your own AI Studio app the same way: build it and put it in `app/static/apps/<name>/` (see [`frontends/README.md`](frontends/README.md)).
+PromptDJ, Prompt DJ Kaoss and Lyria Snake are the original AI Studio apps with no code changes. To host your own AI Studio app the same way, build it and put it in `app/static/apps/<name>/` (see [`frontends/README.md`](frontends/README.md)).
 
 ## Models
 
@@ -155,7 +193,9 @@ The big model loads the first time someone picks it (about 45 seconds on Cloud R
 
 ## Deploy options
 
-Set these in front of `deploy.sh`, e.g. `ACCESS_MODE=iap ./deploy/cloudrun/deploy.sh`. The full list is at the top of [`deploy.sh`](deploy/cloudrun/deploy.sh).
+By default your server is public: anyone who has the URL can use it. To restrict it, use `APP_ACCESS_TOKEN` or `ACCESS_MODE` below.
+
+Set options in front of `deploy.sh`, e.g. `ACCESS_MODE=iap ./deploy/cloudrun/deploy.sh`. The full list is at the top of [`deploy.sh`](deploy/cloudrun/deploy.sh).
 
 | Setting | What it does |
 | :--- | :--- |

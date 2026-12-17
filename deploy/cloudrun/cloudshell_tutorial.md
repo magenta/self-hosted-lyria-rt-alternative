@@ -2,15 +2,15 @@
 
 <walkthrough-tutorial-duration duration="30"></walkthrough-tutorial-duration>
 
-This replaces the Lyria RealTime API with your own **Magenta RealTime 2** server
-and the PromptDJ apps, on a Cloud Run **NVIDIA L4 GPU** that scales to zero
-($0 when idle).
+This deploys your own replacement for the Lyria RealTime API: a **Magenta RealTime 2**
+server on a Cloud Run **NVIDIA L4 GPU**, plus the PromptDJ demo apps. It costs about
+$1 an hour while someone is playing, and nothing when nobody is.
 
 ## Pick a project
 
 <walkthrough-project-setup billing="true"></walkthrough-project-setup>
 
-Make it the default for this shell:
+Make it the default for this terminal:
 
 ```sh
 gcloud config set project <walkthrough-project-id/>
@@ -18,44 +18,51 @@ gcloud config set project <walkthrough-project-id/>
 
 ## Deploy
 
+Run this in the terminal (you're already in the repo):
+
 ```sh
 ./deploy/cloudrun/deploy.sh
 ```
 
-The script enables the needed APIs, builds the GPU image with Cloud Build
-(about 20-30 minutes the first time, ~5 minutes for later deploys), deploys it to Cloud Run
-with one L4 GPU, and waits until the model is warmed up.
+It builds the server with Cloud Build (20–30 minutes the first time, about 5 after
+that), deploys it to Cloud Run with one L4 GPU, and waits until the model is ready.
+At the end it prints **your server's URL**.
 
-If your organization does not allow public (unauthenticated) services, use
-Google sign-in through Identity-Aware Proxy instead:
+Your server is public: anyone who has the URL can use it. If your organization
+doesn't allow public services, or you want people to sign in with Google, deploy
+this way instead:
 
 ```sh
 ACCESS_MODE=iap ./deploy/cloudrun/deploy.sh
 ```
 
-The app starts on `mrt2_small` and offers `mrt2_base` (2.4B parameters, higher
-fidelity) in its model picker. For a ~10 GB smaller image with only the small
-model:
+## Try it
+
+Open your server's URL, pick an app (PromptDJ, PromptDJ MIDI, Prompt DJ Kaoss or
+Lyria Snake) and press play. The bar in each app's bottom-left corner switches apps
+and models (MRT2 Small or Base).
+
+When nobody has played for a while, the GPU shuts down to save money; the next
+visit takes 1–2 minutes to start it again (the page shows progress).
+
+## Use it from your app
+
+Follow
+[Step 2 of the README](https://github.com/magenta/self-hosted-lyria-rt-alternative#step-2-point-your-app-at-it):
+change your app's import, and replace `https://YOUR-SERVER` in the examples with
+your server's URL. To look up the URL again:
 
 ```sh
-MRT_MODELS=mrt2_small ./deploy/cloudrun/deploy.sh
+gcloud run services describe mrt2-prompt-dj --region=us-central1 --format='value(status.url)'
 ```
 
-## Open Prompt DJ
+## Clean up
 
-Open the URL printed at the end (your server's URL), pick an app (PromptDJ,
-PromptDJ MIDI, Prompt DJ Kaoss or Lyria Snake) and press play. The bar in each
-app's bottom-left corner switches apps and models (MRT2 Small or Base). After a
-period of inactivity the GPU scales to zero; the next visit cold-starts it
-(about 1-2 minutes, the page shows progress).
-
-To use the server from your own app, follow Step 2 of the README and replace
-`https://YOUR-SERVER` in its examples with this URL.
-
-Check real-time performance from the terminal:
+To stop all charges, delete the service and its images:
 
 ```sh
-python3 scripts/test_realtime_stream.py --url "$(gcloud run services describe mrt2-prompt-dj --region=us-central1 --format='value(status.url)')"
+gcloud run services delete mrt2-prompt-dj --region=us-central1
+gcloud artifacts repositories delete prompt-dj --location=us-central1
 ```
 
 <walkthrough-conclusion-trophy></walkthrough-conclusion-trophy>
