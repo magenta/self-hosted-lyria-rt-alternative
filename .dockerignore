@@ -17,7 +17,13 @@ checkpoints
 resources
 jax_cache
 .env
-.env.local
+.env.*
+*.pem
+*.key
+*.p12
+credentials*.json
+*service-account*.json
+*-key.json
 .DS_Store
 .vscode
 .idea

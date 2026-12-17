@@ -7,6 +7,7 @@ import asyncio
 import base64
 from collections import defaultdict
 from contextlib import asynccontextmanager
+import copy
 import dataclasses
 import hashlib
 import hmac
@@ -24,6 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import HTTPConnection
 import uvicorn
+from uvicorn.config import LOGGING_CONFIG
 
 from app.config import ServerConfig, VALID_MODEL_SIZES
 from app.engine import FRAME_MS, BaseStreamingEngine, WeightedPrompt, sanitize_prompts
@@ -108,6 +110,57 @@ def _tokens_match(expected: str, provided: str | None) -> bool:
   return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
 
 
+# Size caps for what clients send; the apps' JSON messages are tiny.
+MAX_BODY_BYTES = 64 * 1024
+MAX_WS_MESSAGE_BYTES = 256 * 1024
+
+
+async def _read_json(request: Request, limit: int = MAX_BODY_BYTES) -> Any:
+  """The request's JSON body: 413 if larger than `limit` bytes, 400 if invalid."""
+  declared = request.headers.get("content-length", "")
+  if declared.isdigit() and int(declared) > limit:
+    raise HTTPException(status_code=413, detail="Request body too large")
+  body = bytearray()
+  async for chunk in request.stream():
+    body += chunk
+    if len(body) > limit:
+      raise HTTPException(status_code=413, detail="Request body too large")
+  try:
+    return json.loads(body)
+  except ValueError as exc:
+    raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+
+
+class RedactSecretsFilter(logging.Filter):
+  """Keeps API keys out of the logs.
+
+  Browsers can only send an API key in the WebSocket URL (`?key=...`), which
+  would otherwise be logged with every connection.
+  """
+
+  _SECRET_PARAM = re.compile(r"([?&](?:key|access_token)=)[^&\s\"']+")
+
+  def _redact(self, value: Any) -> Any:
+    return self._SECRET_PARAM.sub(r"\1REDACTED", value) if isinstance(value, str) else value
+
+  def filter(self, record: logging.LogRecord) -> bool:
+    record.msg = self._redact(record.msg)
+    if isinstance(record.args, tuple):  # Keep the shape uvicorn's formatters expect.
+      record.args = tuple(self._redact(arg) for arg in record.args)
+    elif isinstance(record.args, dict):
+      record.args = {k: self._redact(v) for k, v in record.args.items()}
+    return True
+
+
+def uvicorn_log_config() -> dict[str, Any]:
+  """Uvicorn's default logging, with API keys redacted."""
+  config = copy.deepcopy(LOGGING_CONFIG)
+  config.setdefault("filters", {})["redact_secrets"] = {"()": RedactSecretsFilter}
+  for handler in config["handlers"].values():
+    handler.setdefault("filters", []).append("redact_secrets")
+  return config
+
+
 class CollapseSlashesMiddleware:
   """Treat `//ws/...` like `/ws/...`.
 
@@ -157,11 +210,10 @@ def create_app(
   # A slot = a listener actively generating (GPU time is the bottleneck).
   slots = StreamSlots(cfg.max_concurrent_streams)
 
-  # TODO(security): When APP_ACCESS_TOKEN is unset, endpoints run in open
-  # single-user sandbox mode (intended for personal Cloud Run prototypes). For
-  # any shared or clinical deployment (such as UCSF CHIME), set APP_ACCESS_TOKEN
-  # via Secret Manager or enable Cloud Run IAM / Identity-Aware Proxy
-  # (ACCESS_MODE=iap in deploy/cloudrun/deploy.sh).
+  # Security: without APP_ACCESS_TOKEN, anyone who can reach the server can use
+  # it (fine for a personal prototype). For anything shared, set
+  # APP_ACCESS_TOKEN or put the service behind Cloud Run IAM / Identity-Aware
+  # Proxy (ACCESS_MODE=private or iap in deploy/cloudrun/deploy.sh).
 
   registry = ModelRegistry(cfg, preloaded=engine)
 
@@ -349,10 +401,7 @@ def create_app(
     use it too, until the browser loads a page again.
     """
     _require_auth_http(request)
-    try:
-      body = await request.json()
-    except Exception as exc:
-      raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    body = await _read_json(request)
     name = body.get("model") if isinstance(body, dict) else None
     if not isinstance(name, str) or not registry.ensure_loading(name):
       raise HTTPException(status_code=400, detail=f"Model {name!r} is not available")
@@ -674,10 +723,7 @@ def create_app(
       raise HTTPException(status_code=404, detail="Session not found")
     sess.last_active = time.monotonic()
 
-    try:
-      body = await request.json()
-    except Exception as exc:
-      raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    body = await _read_json(request)
     if not isinstance(body, dict):
       raise HTTPException(status_code=400, detail="Body must be a JSON object")
 
@@ -783,6 +829,8 @@ def main() -> None:
       level=logging.INFO,
       format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
   )
+  for handler in logging.getLogger().handlers:
+    handler.addFilter(RedactSecretsFilter())
   parser = argparse.ArgumentParser(description="MRT2 Prompt DJ streaming server")
   parser.add_argument(
       "--model",
@@ -816,6 +864,8 @@ def main() -> None:
       host=cfg.host,
       port=cfg.port,
       log_level="info",
+      log_config=uvicorn_log_config(),
+      ws_max_size=MAX_WS_MESSAGE_BYTES,
       ws_ping_interval=20.0,
       ws_ping_timeout=60.0,
       timeout_graceful_shutdown=5,

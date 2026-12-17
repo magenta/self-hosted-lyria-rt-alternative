@@ -20,8 +20,13 @@ jax_cache/
 
 # Environment & local secrets
 .env
-.env.local
-.modal.toml
+.env.*
+*.pem
+*.key
+*.p12
+credentials*.json
+*service-account*.json
+*-key.json
 
 # OS / Editors
 .DS_Store

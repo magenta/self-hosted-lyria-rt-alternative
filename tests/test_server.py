@@ -431,3 +431,34 @@ def test_models_env_parsing(monkeypatch):
     ServerConfig.from_env()
   monkeypatch.delenv("MRT_MODELS")
   assert ServerConfig.from_env().selectable_models == ("mrt2_small",)
+
+
+def test_request_bodies_are_capped():
+  with _make_client() as client:
+    huge = json.dumps({"model": "mrt2_small", "pad": "x" * 100_000})
+    r = client.post("/api/model", content=huge, headers={"Content-Type": "application/json"})
+    assert r.status_code == 413
+    r = client.post("/api/model", content="{not json", headers={"Content-Type": "application/json"})
+    assert r.status_code == 400
+    r = client.post("/api/model", json={"model": "mrt2_small"})
+    assert r.status_code == 200
+
+
+def test_api_keys_stay_out_of_logs():
+  import logging  # pylint: disable=import-outside-toplevel
+  from uvicorn.logging import AccessFormatter  # pylint: disable=import-outside-toplevel
+  from app.server import RedactSecretsFilter, uvicorn_log_config  # pylint: disable=import-outside-toplevel
+
+  redact = RedactSecretsFilter()
+  # Uvicorn's WebSocket line: browsers can only send their key in the URL.
+  ws = logging.LogRecord("uvicorn.error", logging.INFO, __file__, 1, '%s - "WebSocket %s" [accepted]',
+                         ("1.2.3.4:5", "/ws/x?key=s3cret-key&model=m"), None)
+  assert redact.filter(ws)
+  assert "s3cret" not in ws.getMessage() and "?key=REDACTED&model=m" in ws.getMessage()
+  # Access lines keep the argument shape uvicorn's formatter unpacks.
+  access = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+                             ("1.2.3.4:5", "GET", "/api/status?access_token=s3cret-key", "1.1", 200), None)
+  redact.filter(access)
+  line = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s').format(access)
+  assert "s3cret" not in line and "access_token=REDACTED" in line
+  assert all("redact_secrets" in h["filters"] for h in uvicorn_log_config()["handlers"].values())

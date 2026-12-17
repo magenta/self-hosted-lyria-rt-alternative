@@ -1000,8 +1000,9 @@
     ev.preventDefault();
     accessToken = authInput.value.trim();
     // Session cookie (gone when the browser closes) so the bundled Lyria apps
-    // under /apps/ can authenticate their WebSockets too.
-    document.cookie = `mrt_access_token=${encodeURIComponent(accessToken)}; path=/; samesite=strict`;
+    // under /apps/ can authenticate their WebSockets too. HTTPS-only on HTTPS.
+    const secure = location.protocol === 'https:' ? '; secure' : '';
+    document.cookie = `mrt_access_token=${encodeURIComponent(accessToken)}; path=/; samesite=strict${secure}`;
     authInput.value = '';
     authModal.classList.add('modal-hidden');
     pollStatus();
