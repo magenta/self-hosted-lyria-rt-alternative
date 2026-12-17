@@ -186,6 +186,9 @@ export class LiveMusicSession {
 
   /** Closes the connection. */
   close() {
+    // You asked to close: a connection that drops while closing isn't an error
+    // (`callbacks.onclose` still reports how it ended).
+    this.conn.onerror = null;
     this.conn.close();
   }
 }
