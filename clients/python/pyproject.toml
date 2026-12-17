@@ -1,0 +1,14 @@
+[project]
+name = "lyria-rt"
+version = "1.0.0"
+description = "Drop-in replacement for the Gemini SDK's Lyria RealTime (live music) client, for a self-hosted server."
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = ["websockets>=13.0"]
+
+[project.urls]
+Homepage = "https://github.com/magenta/self-hosted-lyria-rt-alternative"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

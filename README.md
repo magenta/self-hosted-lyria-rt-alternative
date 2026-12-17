@@ -2,7 +2,7 @@
 
 **Self-host a drop-in replacement for the Lyria RealTime API.**
 
-Google's Lyria RealTime API (`models/lyria-realtime-exp`, the live music API in the [Gemini API music generation docs](https://ai.google.dev/gemini-api/docs/music-generation)) [shut down on December 15, 2026](https://aistudio.google.com/docs/deprecations#lyria-preview-models). This kit runs the same API on your own server. It generates music with Google's open-weights [Magenta RealTime 2](https://huggingface.co/google/magenta-realtime-2) model, but speaks the Lyria RealTime protocol, so code written for Lyria RealTime keeps working: point the Gemini SDK at your server instead of Google's, and nothing else changes.
+Google's Lyria RealTime API (`models/lyria-realtime-exp`, the live music API in the [Gemini API music generation docs](https://ai.google.dev/gemini-api/docs/music-generation)) [shut down on December 15, 2026](https://aistudio.google.com/docs/deprecations#lyria-preview-models). This kit runs the same API on your own server. It generates music with Google's open-weights [Magenta RealTime 2](https://huggingface.co/google/magenta-realtime-2) model, but speaks the Lyria RealTime protocol, so code written for Lyria RealTime keeps working: change its import to the drop-in client your server hosts, which has the same API, and nothing else changes.
 
 Your server also hosts the Lyria RealTime demo apps (PromptDJ, PromptDJ MIDI, Prompt DJ Kaoss and Lyria Snake), so you can play with it in a browser right away.
 
@@ -40,26 +40,22 @@ The server runs at `http://127.0.0.1:8080`. The script sets everything up on fir
 
 ## Step 2: Point your app at it
 
-Take your code from the Lyria RealTime docs and change only how the client is created.
+Your server hosts drop-in copies of the Gemini SDK's Lyria RealTime client, one for JavaScript and one for Python. Take your code from the Lyria RealTime docs and change only the import (and, outside the browser, where the server is).
 
-**JavaScript** (`@google/genai`):
+**JavaScript in a web page:** import the client from your server. It connects back to the server it came from.
 
 ```diff
- import { GoogleGenAI } from '@google/genai';
+-import { GoogleGenAI } from '@google/genai';
++import { GoogleGenAI } from 'https://YOUR-SERVER/sdk/genai.js';
 
- const ai = new GoogleGenAI({
--  apiKey: process.env.GEMINI_API_KEY,
-+  apiKey: 'unused',  // any value, or your server's APP_ACCESS_TOKEN
-   apiVersion: 'v1alpha',
-+  httpOptions: { baseUrl: 'https://YOUR-SERVER' },  // or http://127.0.0.1:8080
- });
+ const ai = new GoogleGenAI({ apiVersion: 'v1alpha' });
 
  const session = await ai.live.music.connect({
    model: 'models/lyria-realtime-exp',
    callbacks: {
      onmessage: (message) => {
        for (const chunk of message.serverContent?.audioChunks ?? []) {
-         play(Buffer.from(chunk.data, 'base64'));  // 48 kHz stereo 16-bit PCM
+         play(chunk.data);  // base64 48 kHz stereo 16-bit PCM
        }
      },
      onerror: (error) => console.error(error),
@@ -75,17 +71,24 @@ Take your code from the Lyria RealTime docs and change only how the client is cr
  session.play();
 ```
 
-**Python** (`google-genai`):
+**JavaScript in Node.js 22+ or a bundled app:** copy the client and its TypeScript types into your project with `curl -O https://YOUR-SERVER/sdk/genai.js -O https://YOUR-SERVER/sdk/genai.d.ts`, import `./genai.js` instead of `@google/genai`, and say where your server is: `new GoogleGenAI({ apiVersion: 'v1alpha', httpOptions: { baseUrl: 'https://YOUR-SERVER' } })`.
+
+**Python:** install the client, then replace `google` with `lyria_rt` in your imports and say where your server is.
+
+```bash
+pip install "lyria-rt @ git+https://github.com/magenta/self-hosted-lyria-rt-alternative#subdirectory=clients/python"
+```
 
 ```diff
  import asyncio
- from google import genai
- from google.genai import types
+-from google import genai
+-from google.genai import types
++from lyria_rt import genai
++from lyria_rt.genai import types
 
  client = genai.Client(
 -    http_options={"api_version": "v1alpha"},
-+    api_key="unused",  # any value, or your server's APP_ACCESS_TOKEN
-+    http_options={"api_version": "v1alpha", "base_url": "https://YOUR-SERVER"},
++    http_options={"api_version": "v1alpha", "base_url": "https://YOUR-SERVER"},  # or http://127.0.0.1:8080
  )
 
  async def main():
@@ -104,18 +107,24 @@ Take your code from the Lyria RealTime docs and change only how the client is cr
  asyncio.run(main())
 ```
 
-The rest of the API works as documented: `setWeightedPrompts`, `setMusicGenerationConfig`, `play`, `pause`, `stop`, `resetContext` and `close`, with audio arriving in `serverContent.audioChunks`. To check your server with the official Python SDK, run `pip install "google-genai<3.10"` and then `python3 scripts/test_genai_sdk.py --url https://YOUR-SERVER`.
+Instead of pip, you can copy `lyria_rt.py` from `https://YOUR-SERVER/sdk/lyria_rt.py` into your project; it only needs `pip install websockets`.
+
+The rest of the API works as documented: `setWeightedPrompts`, `setMusicGenerationConfig`, `play`, `pause`, `stop`, `resetContext` and `close` (in Python, `set_weighted_prompts` and so on, plus `receive`), with audio arriving in `serverContent.audioChunks`. Pass an API key only if your server sets `APP_ACCESS_TOKEN`. To check your server from Python, run `python3 scripts/test_genai_sdk.py --url https://YOUR-SERVER`.
+
+Each client is a single file that doesn't use Google's SDKs (the Python one needs only `websockets`), so SDK updates can't break your app, and your app can keep using the latest SDK for other Gemini APIs. See [`clients/`](clients/README.md).
+
+### Or keep Google's SDK
+
+Google's SDKs also work with your server if you only change how the client is created: `httpOptions: { baseUrl: 'https://YOUR-SERVER' }` in JavaScript, `http_options={"base_url": "https://YOUR-SERVER"}` in Python, plus `apiKey`/`api_key` set to any value. But both SDKs removed live music in version 3.10, so your app has to stay on 3.9 or earlier (`npm install @google/genai@3.9`, `pip install "google-genai<3.10"`). The Python SDK also always connects with `wss://`, so it needs an HTTPS server such as your Cloud Run URL. To check your server with it, run `python3 scripts/test_genai_sdk.py --url https://YOUR-SERVER --client google-genai`.
 
 ### What's different from Lyria RealTime
 
 - **The model:** Magenta RealTime 2 makes the music. `models/lyria-realtime-exp` plays the server's default model (`mrt2_small`); ask for `models/mrt2_small` or `models/mrt2_base` to pick one ([compare them](#models)).
 - **Settings:** `temperature`, `topK` and `guidance` work as before. `bpm`, `density`, `brightness`, `scale`, `muteBass`, `muteDrums`, `onlyBassAndDrums`, `seed` and `musicGenerationMode` are accepted but ignored, because Magenta RealTime 2 has no equivalent yet.
 - **No prompt filtering:** the server never sends `filteredPrompt`.
-- **API key:** any value works, unless you set `APP_ACCESS_TOKEN` on the server; then that token is the key.
+- **API key:** none is needed, unless you set `APP_ACCESS_TOKEN` on the server; then that token is the key.
 - **One stream at a time** by default, since there's one GPU. If someone else is already playing, `play` closes the connection with code 1013 (try again later). Set `MAX_CONCURRENT_STREAMS` to share the GPU.
-- **SDK versions:** both SDKs removed live music in version 3.10, after the shutdown. Keep the version your app already uses, or pin one up to 3.9 (`npm install @google/genai@3.9`, `pip install "google-genai<3.10"`).
-- **Python with a local server:** the Python SDK always connects with `wss://`, so it needs an HTTPS server such as your Cloud Run URL. The JavaScript SDK also works with `http://127.0.0.1:8080`.
-- **Without an SDK:** open a WebSocket to `wss://YOUR-SERVER/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateMusic` and send the same JSON messages as the Gemini API (`setup`, `clientContent`, `musicGenerationConfig`, `playbackControl`).
+- **Without a client library:** open a WebSocket to `wss://YOUR-SERVER/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateMusic` and send the same JSON messages as the Gemini API (`setup`, `clientContent`, `musicGenerationConfig`, `playbackControl`).
 
 ## Try the demo apps
 
@@ -172,7 +181,7 @@ To delete everything: `gcloud run services delete mrt2-prompt-dj --region=us-cen
 - **Public access couldn't be granted:** your organization blocks public services. Redeploy with `ACCESS_MODE=iap` (browser apps), or `ACCESS_MODE=private` and connect through `gcloud run services proxy`.
 - **Connection closed with code 1013, or "already streaming to another listener":** someone else is playing. Wait, or raise `MAX_CONCURRENT_STREAMS`.
 - **Connection closed with code 1008:** wrong API key (see `APP_ACCESS_TOKEN`) or an unknown model name.
-- **`live.music.connect` throws "no longer supported":** your SDK is 3.10 or newer; pin 3.9 or earlier.
+- **`live.music.connect` throws "no longer supported":** your app uses Google's SDK 3.10 or newer. Switch to the client your server hosts ([Step 2](#step-2-point-your-app-at-it)), or pin the SDK to 3.9 or earlier.
 - **Choppy audio behind a corporate proxy:** open PromptDJ MIDI with `?transport=http` added to the URL.
 - **Anything else:** check the logs with `gcloud run services logs read mrt2-prompt-dj --region=us-central1 --limit=100`.
 
@@ -185,10 +194,11 @@ pytest                                                   # tests (no GPU needed)
 ./scripts/run_local.sh --mock                            # server + apps with a stand-in synth
 (cd frontends && npm install && npm run build)           # rebuild the demo apps after editing them
 python3 scripts/test_realtime_stream.py --url YOUR_URL   # check a deployment end to end
-python3 scripts/test_genai_sdk.py --url YOUR_URL         # check it with the official Python SDK
+python3 scripts/test_genai_sdk.py --url YOUR_URL         # check it with the Python client
+node tests/js_client_smoke.mjs --url YOUR_URL            # check it with the JavaScript client
 ```
 
-How it works: MusicCoCa turns each prompt into a style embedding, and the weights blend them. Magenta RealTime 2 then generates 48 kHz stereo audio 40 ms at a time, and the server streams it to the client while staying about a second ahead of playback. The model runs with JAX on NVIDIA GPUs and with MLX on Macs. The Lyria RealTime protocol is implemented in [`app/lyria_compat.py`](app/lyria_compat.py).
+How it works: MusicCoCa turns each prompt into a style embedding, and the weights blend them. Magenta RealTime 2 then generates 48 kHz stereo audio 40 ms at a time, and the server streams it to the client while staying about a second ahead of playback. The model runs with JAX on NVIDIA GPUs and with MLX on Macs. The Lyria RealTime protocol is implemented in [`app/lyria_compat.py`](app/lyria_compat.py), and the drop-in clients are in [`clients/`](clients/).
 
 ## License
 

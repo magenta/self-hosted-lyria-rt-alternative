@@ -6,9 +6,9 @@ reset context) and stream 48 kHz stereo 16-bit PCM, base64-encoded, like Lyria:
 
 * `/ws/google.ai.generativelanguage.{version}.GenerativeService.BidiGenerateMusic`:
   the Gemini API's own Lyria RealTime protocol at the same path as on
-  generativelanguage.googleapis.com. The official SDKs (`@google/genai` and
-  `google-genai` up to 3.9) connect to it when their base URL points at this
-  server, so existing apps only change that URL (and their API key).
+  generativelanguage.googleapis.com. The drop-in clients in clients/ (served
+  at /sdk/) speak it, and so do the official SDKs (`@google/genai` and
+  `google-genai` up to 3.9) when their base URL points at this server.
 * `/api/live-ws`: the protocol of AI Studio's `genaiProxy.ts`, the drop-in
   `@google/genai` shim used by apps exported from AI Studio Build (PromptDJ,
   Prompt DJ Kaoss, ...). Those apps run against this server unchanged.

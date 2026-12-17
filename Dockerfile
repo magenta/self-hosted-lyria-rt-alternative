@@ -82,6 +82,7 @@ ENV MRT_MODELS=${MRT_MODELS}
 # 3) Application code (small; changes most often).
 FROM ${BASE_IMAGE} AS app
 COPY app /app/app
+COPY clients /app/clients
 COPY scripts /app/scripts
 
 USER appuser

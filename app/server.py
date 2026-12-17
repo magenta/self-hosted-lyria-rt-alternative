@@ -48,6 +48,13 @@ from app.streaming import (  # pylint: disable=unused-import
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 APPS_DIR = STATIC_DIR / "apps"
+CLIENTS_DIR = Path(__file__).resolve().parent.parent / "clients"
+# Drop-in Lyria RealTime clients (see clients/), served at /sdk/<name>.
+SDK_FILES = {
+    "genai.js": (CLIENTS_DIR / "js" / "genai.js", "text/javascript; charset=utf-8"),
+    "genai.d.ts": (CLIENTS_DIR / "js" / "genai.d.ts", "text/plain; charset=utf-8"),
+    "lyria_rt.py": (CLIENTS_DIR / "python" / "lyria_rt.py", "text/x-python; charset=utf-8"),
+}
 
 _ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "HEAD", "OPTIONS"})
 CLIENT_COOKIE = "mrt_cid"
@@ -254,7 +261,7 @@ def create_app(
     )
     if path.startswith("/api/") or path.startswith("/health"):
       response.headers["Cache-Control"] = "no-store"
-    elif path == "/" or path.startswith(("/static/", "/apps/")):
+    elif path == "/" or path.startswith(("/static/", "/apps/", "/sdk/")):
       # Always revalidate (ETag) so redeploys never serve a stale UI.
       response.headers["Cache-Control"] = "no-cache"
     is_page = response.headers.get("content-type", "").startswith("text/html")
@@ -283,6 +290,18 @@ def create_app(
   @app.get("/favicon.ico", include_in_schema=False)
   async def favicon():
     return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+  @app.get("/sdk/{name}")
+  async def sdk_file(name: str):
+    """The drop-in Lyria RealTime clients, importable straight from this server.
+
+    Any site may load them (e.g. `import ... from 'https://SERVER/sdk/genai.js'`).
+    """
+    path, media_type = SDK_FILES.get(name, (None, None))
+    if path is None or not path.is_file():
+      raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(path, media_type=media_type,
+                        headers={"Access-Control-Allow-Origin": "*"})
 
   @app.get("/healthz")
   async def healthz():
