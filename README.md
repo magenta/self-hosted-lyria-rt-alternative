@@ -20,7 +20,7 @@ cd self-hosted-lyria-rt-alternative
 GCP_PROJECT=your-project-id ./deploy/cloudrun/deploy.sh
 ```
 
-This deploys the server to Cloud Run on one NVIDIA L4 GPU and prints its URL, e.g. `https://mrt2-prompt-dj-xxxxxxxx-uc.a.run.app`. The first build takes 20–30 minutes; later deploys take about 5. It costs about \$1/hr while someone is playing and \$0 when nobody is (see [Cost](#cost)).
+This deploys the server to Cloud Run on one NVIDIA L4 GPU and ends by printing **your server's URL**, like `https://mrt2-prompt-dj-abc123xyz-uc.a.run.app`. Open it in a browser to play the demo apps. The first build takes 20–30 minutes; later deploys take about 5. It costs about \$1/hr while someone is playing and \$0 when nobody is (see [Cost](#cost)).
 
 ### On your own computer
 
@@ -30,7 +30,7 @@ cd self-hosted-lyria-rt-alternative
 ./scripts/run_local.sh
 ```
 
-The server runs at `http://127.0.0.1:8080`. The script sets everything up on first run and downloads the weights to `~/Documents/Magenta/self_hosted_lyria_rt_alternative`.
+**Your server's URL** is `http://127.0.0.1:8080`. The script sets everything up on first run and downloads the weights to `~/Documents/Magenta/self_hosted_lyria_rt_alternative`.
 
 | Your computer | What runs | You need |
 | :--- | :--- | :--- |
@@ -39,6 +39,9 @@ The server runs at `http://127.0.0.1:8080`. The script sets everything up on fir
 | Anything else | `./scripts/run_local.sh --mock`: a stand-in synth instead of the model, for trying the apps and API | Python 3.12+ or `uv` |
 
 ## Step 2: Point your app at it
+
+> [!IMPORTANT]
+> **`YOUR-SERVER` below means your server's URL from Step 1.** Replace `https://YOUR-SERVER` with the URL `deploy.sh` printed, like `https://mrt2-prompt-dj-abc123xyz-uc.a.run.app`, or with `http://127.0.0.1:8080` if the server runs on your computer. To look up the Cloud Run URL again, run `gcloud run services describe mrt2-prompt-dj --region=us-central1 --format='value(status.url)'`.
 
 Your server hosts drop-in copies of the Gemini SDK's Lyria RealTime client, one for JavaScript and one for Python. Take your code from the Lyria RealTime docs and change only the import (and, outside the browser, where the server is).
 
@@ -124,7 +127,7 @@ Google's SDKs also work with your server if you only change how the client is cr
 - **No prompt filtering:** the server never sends `filteredPrompt`.
 - **API key:** none is needed, unless you set `APP_ACCESS_TOKEN` on the server; then that token is the key.
 - **One stream at a time** by default, since there's one GPU. If someone else is already playing, `play` closes the connection with code 1013 (try again later). Set `MAX_CONCURRENT_STREAMS` to share the GPU.
-- **Without a client library:** open a WebSocket to `wss://YOUR-SERVER/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateMusic` and send the same JSON messages as the Gemini API (`setup`, `clientContent`, `musicGenerationConfig`, `playbackControl`).
+- **Without a client library:** open a WebSocket to `wss://YOUR-SERVER/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateMusic` (`ws://` for a local server) and send the same JSON messages as the Gemini API (`setup`, `clientContent`, `musicGenerationConfig`, `playbackControl`).
 
 ## Try the demo apps
 
@@ -193,9 +196,9 @@ uv pip install -e ".[dev]"
 pytest                                                   # tests (no GPU needed)
 ./scripts/run_local.sh --mock                            # server + apps with a stand-in synth
 (cd frontends && npm install && npm run build)           # rebuild the demo apps after editing them
-python3 scripts/test_realtime_stream.py --url YOUR_URL   # check a deployment end to end
-python3 scripts/test_genai_sdk.py --url YOUR_URL         # check it with the Python client
-node tests/js_client_smoke.mjs --url YOUR_URL            # check it with the JavaScript client
+python3 scripts/test_realtime_stream.py --url https://YOUR-SERVER   # check a deployment end to end
+python3 scripts/test_genai_sdk.py --url https://YOUR-SERVER         # check it with the Python client
+node tests/js_client_smoke.mjs --url https://YOUR-SERVER            # check it with the JavaScript client
 ```
 
 How it works: MusicCoCa turns each prompt into a style embedding, and the weights blend them. Magenta RealTime 2 then generates 48 kHz stereo audio 40 ms at a time, and the server streams it to the client while staying about a second ahead of playback. The model runs with JAX on NVIDIA GPUs and with MLX on Macs. The Lyria RealTime protocol is implemented in [`app/lyria_compat.py`](app/lyria_compat.py), and the drop-in clients are in [`clients/`](clients/).

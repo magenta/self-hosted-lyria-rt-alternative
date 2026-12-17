@@ -282,20 +282,22 @@ echo ""
 echo "=== Deployment Complete ==="
 case "${ACCESS_MODE}" in
   public)
-    echo "Prompt DJ URL: ${SERVICE_URL}"
+    echo "Your server's URL: ${SERVICE_URL}"
+    echo "  Open it in a browser to play the demo apps. In the README's code examples,"
+    echo "  replace https://YOUR-SERVER with it."
     echo ""
     echo "Verify real-time streaming from a terminal:"
     echo "  python3 scripts/test_realtime_stream.py --url ${SERVICE_URL}"
     ;;
   iap)
-    echo "Prompt DJ URL (Google sign-in required): ${SERVICE_URL}"
+    echo "Your server's URL (Google sign-in required): ${SERVICE_URL}"
     echo "Grant more people access with:"
     echo "  gcloud iap web add-iam-policy-binding --project=${PROJECT} --region=${REGION} \\"
     echo "    --resource-type=cloud-run --service=${SERVICE} \\"
     echo "    --member=user:friend@example.com --role=roles/iap.httpsResourceAccessor"
     ;;
   private)
-    echo "Service URL (IAM-protected): ${SERVICE_URL}"
+    echo "Your server's URL (IAM-protected): ${SERVICE_URL}"
     echo "Open Prompt DJ through an authenticated local proxy:"
     echo "  gcloud run services proxy ${SERVICE} --project=${PROJECT} --region=${REGION} --port=8080"
     echo "  # then browse to http://localhost:8080"
